@@ -310,17 +310,24 @@ class PrintService:
                     copies=copies,
                 )
         elif job_type == "qrcode":
+            # Older jobs lack text_position / quiet_zone / margin_mm: the
+            # defaults reproduce the old layout.
             if params.get("text"):
                 printer.print_qrcode_with_text(
                     params["data"],
                     text=params["text"],
+                    text_position=params.get("text_position") or "bottom",
                     ecc_level=params.get("ecc_level", "M"),
+                    border=params.get("quiet_zone", 4),
+                    margin_mm=params.get("margin_mm"),
                     copies=copies,
                 )
             else:
                 printer.print_qrcode(
                     params["data"],
                     ecc_level=params.get("ecc_level", "M"),
+                    border=params.get("quiet_zone", 4),
+                    margin_mm=params.get("margin_mm"),
                     copies=copies,
                 )
         else:

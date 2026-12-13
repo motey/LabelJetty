@@ -5,11 +5,17 @@ or extracted as a standalone package.
 """
 
 from labeljetty.printer.connection import TSPLPrinterConnectionUSB
-from labeljetty.printer.tspl import JobType, TSPLPrinter, TSPLPrinterStatusMessage
+from labeljetty.printer.tspl import (
+    JobType,
+    QRTextPosition,
+    TSPLPrinter,
+    TSPLPrinterStatusMessage,
+)
 
 __all__ = [
     "TSPLPrinterConnectionUSB",
     "TSPLPrinter",
     "TSPLPrinterStatusMessage",
     "JobType",
+    "QRTextPosition",
 ]

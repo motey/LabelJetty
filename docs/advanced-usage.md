@@ -10,6 +10,7 @@ authentication, the REST API, text auto-fit, and Homebox integration. Every sett
 - [The web UI](#the-web-ui)
 - [The REST API](#the-rest-api)
 - [Text rendering & auto-fit](#text-rendering--auto-fit)
+- [QR code layout](#qr-code-layout)
 - [Homebox integration](#homebox-integration)
 - [Docker tags & architectures](#docker-tags--architectures)
 
@@ -284,7 +285,7 @@ All routes are under the `/api` prefix. In `protected` mode, send an API token a
 | `POST /api/print/text` | JSON `{"text": "..."}` (optional `font_size`, `fit`; auto-fits if omitted) | Enqueue plain text |
 | `POST /api/print/markdown` | JSON `{"text": "# Hi\n* a"}` | Enqueue basic markdown |
 | `POST /api/print/barcode` | JSON `{"data": "123", "barcode_type": "128", "text": "..."}` | Enqueue a barcode |
-| `POST /api/print/qrcode` | JSON `{"data": "https://...", "ecc_level": "M", "text": "..."}` | Enqueue a QR code |
+| `POST /api/print/qrcode` | JSON `{"data": "https://...", "ecc_level": "M", "text": "..."}` (optional `text_position`, `margin_mm`, `quiet_zone`; see [QR code layout](#qr-code-layout)) | Enqueue a QR code |
 | `GET  /api/jobs` | `?limit=100` | List recent jobs + their status |
 | `GET  /api/jobs/{job_id}` | - | Status of a single job |
 | `GET  /api/worker/status` | - | Background worker health |
@@ -366,6 +367,29 @@ The same label via the REST API (works the same with or without Docker, it's an 
 curl -s -X POST $BASE/print/text -H 'content-type: application/json' \
   -d '{"text":"Box 12", "fit":"width"}'
 ```
+
+## QR code layout
+
+A QR code label with a caption can be arranged in several ways. The web UI shows these options
+when the label type is "QR code"; the API takes them in the `/print/qrcode` body.
+
+| Option | Default | Values | Effect |
+| --- | --- | --- | --- |
+| `text_position` | `bottom` | `bottom`, `top`, `right`, `left`, `auto` | Where the caption goes. `bottom`/`top`: one line below/above the QR. `right`/`left`: side by side, the QR as tall as the label allows and the caption next to it, wrapped over several lines in the largest font that fits and vertically centered (`right` puts the QR on the left). `auto`: `right` on labels at least 1.5 times wider than tall, otherwise `bottom`. |
+| `margin_mm` | 8 dots (1 mm at 203 dpi); without a caption the QR fills 90% of the shorter label side | 0 to 10 | Blank border around the label content. |
+| `quiet_zone` | `4` | 0 to 4 | White border around the QR itself, in modules (the QR's small squares). 4 is what the QR standard asks for; on a white label with a margin, 1 or 2 usually scans fine and makes the QR noticeably bigger. |
+
+On wide labels like 57×32 mm, side by side gives a much larger QR than the caption below it.
+For example, a long Google Maps link with a short caption:
+
+```sh
+curl -s -X POST $BASE/print/qrcode -H 'content-type: application/json' \
+  -d '{"data":"https://www.google.com/maps/dir/?api=1&destination=Marienplatz", "ecc_level":"L",
+       "text":"Route to Marienplatz", "text_position":"right", "margin_mm":1, "quiet_zone":1}'
+```
+
+The test bench takes the same options as `--position`, `--margin-mm` and `--quiet-zone`. Without a
+caption, `margin_mm` and `quiet_zone` still apply and the QR is centered.
 
 ## Homebox integration
 

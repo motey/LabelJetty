@@ -88,15 +88,23 @@ def render_label_image(
             text=params.get("text"),
         )
     elif job_type == "qrcode":
+        # Jobs stored before these options existed lack the keys: the defaults
+        # reproduce the old layout.
         if params.get("text"):
             img = printer.build_qrcode_with_text_image(
                 params.get("data", ""),
                 text=params["text"],
+                text_position=params.get("text_position") or "bottom",
                 ecc_level=params.get("ecc_level", "M"),
+                border=params.get("quiet_zone", 4),
+                margin_mm=params.get("margin_mm"),
             )
         else:
             img = printer.build_qrcode_image(
-                params.get("data", ""), ecc_level=params.get("ecc_level", "M")
+                params.get("data", ""),
+                ecc_level=params.get("ecc_level", "M"),
+                border=params.get("quiet_zone", 4),
+                margin_mm=params.get("margin_mm"),
             )
     else:
         raise ValueError(f"Unknown job_type for preview: {job_type}")

@@ -44,6 +44,46 @@ def test_print_param_endpoints(client, worker_running, endpoint, payload, job_ty
     assert resp.json()["job_type"] == job_type
 
 
+def test_print_qrcode_stores_layout_options(client, worker_running):
+    resp = client.post(
+        "/api/print/qrcode",
+        json={
+            "data": "https://x",
+            "text": "cap",
+            "text_position": "right",
+            "margin_mm": 0.5,
+            "quiet_zone": 1,
+        },
+    )
+    assert resp.status_code == 200
+    params = resp.json()["params"]
+    assert params["text_position"] == "right"
+    assert params["margin_mm"] == 0.5
+    assert params["quiet_zone"] == 1
+
+
+def test_print_qrcode_layout_defaults(client, worker_running):
+    params = client.post("/api/print/qrcode", json={"data": "https://x"}).json()["params"]
+    assert params["text_position"] == "bottom"
+    assert params["margin_mm"] is None
+    assert params["quiet_zone"] == 4
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"text_position": "diagonal"},
+        {"quiet_zone": 5},
+        {"quiet_zone": -1},
+        {"margin_mm": -0.5},
+        {"margin_mm": 11},
+    ],
+)
+def test_print_qrcode_rejects_invalid_layout_options(client, worker_running, extra):
+    resp = client.post("/api/print/qrcode", json={"data": "https://x", **extra})
+    assert resp.status_code == 422
+
+
 def test_print_requires_running_worker(client):
     # No worker_running fixture → service reports not_started → 503.
     resp = client.post("/api/print/text", json={"text": "x"})

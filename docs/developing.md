@@ -164,7 +164,7 @@ Global options apply to every subcommand:
 
 Per-subcommand options include `--font-size` / `--fit` (text & markdown; see
 [auto-fit](advanced-usage.md#text-rendering--auto-fit)), `--page` (pdf), `--type`/`--text`
-(barcode), and `--ecc`/`--text` (qrcode). Run `uv run labeljetty-testbench --help` (or
+(barcode), and `--ecc`/`--text`/`--position`/`--margin-mm`/`--quiet-zone` (qrcode). Run `uv run labeljetty-testbench --help` (or
 `... <command> --help`) for the full list.
 
 ### Against the real printer

@@ -214,3 +214,150 @@ def test_rotation_90_and_270_auto_fit_differs_from_unrotated():
     black0 = printer.build_text_image("AB", rotate=0).convert("L").histogram()[0]
     black90 = printer.build_text_image("AB", rotate=90).convert("L").histogram()[0]
     assert black0 != black90
+
+
+# --------------------------------------------------------------------------- #
+#  QR code layout options: caption position, margin, quiet zone
+# --------------------------------------------------------------------------- #
+QR_URL = (
+    "https://www.google.com/maps/dir/?api=1&origin=Moos%C3%A4cker+26%2C+85570+"
+    "Markt+Schwaben&destination=Marienplatz%2C+M%C3%BCnchen&travelmode=transit"
+)
+QR_CAPTION = "ÖPNV ab Zuhause, Ziel ersetzen"
+
+
+def _dark(img: Image.Image, x: int, y: int) -> bool:
+    return img.convert("L").getpixel((x, y)) < 128
+
+
+def _first_dark_run(img: Image.Image, fixed: int, axis: str) -> tuple[int, int]:
+    """(start, length) of the first dark run along column ``fixed`` (axis "y")
+    or row ``fixed`` (axis "x")."""
+    n = img.height if axis == "y" else img.width
+    pts = [(fixed, i) if axis == "y" else (i, fixed) for i in range(n)]
+    start = next(i for i, p in enumerate(pts) if _dark(img, *p))
+    end = next((i for i in range(start, n) if not _dark(img, *pts[i])), n)
+    return start, end - start
+
+
+def _module_px_from_left(img: Image.Image) -> tuple[int, int]:
+    """(leftmost dark x, module size) for a QR at the left edge of the label.
+
+    The leftmost dark column is the QR's left finder pattern, whose first dark
+    run is exactly 7 modules tall."""
+    gray = img.convert("L")
+    x = min(
+        x for x in range(gray.width) if any(gray.getpixel((x, y)) < 128 for y in range(gray.height))
+    )
+    _, run = _first_dark_run(img, x, "y")
+    return x, run // 7
+
+
+def _module_px_from_top(img: Image.Image) -> int:
+    """Module size of a QR that is the topmost content (caption below it)."""
+    gray = img.convert("L")
+    y = min(
+        y for y in range(gray.height) if any(gray.getpixel((x, y)) < 128 for x in range(gray.width))
+    )
+    _, run = _first_dark_run(img, y, "x")
+    return run // 7
+
+
+def test_qr_side_by_side_puts_qr_at_left_edge_and_makes_it_bigger():
+    printer, _ = make_printer()  # 57x32 mm @ 203 dpi
+    vertical = printer.build_qrcode_with_text_image(
+        QR_URL, text=QR_CAPTION, ecc_level="L"
+    )
+    horizontal = printer.build_qrcode_with_text_image(
+        QR_URL, text=QR_CAPTION, ecc_level="L", text_position="right",
+        margin_mm=1.0, border=1,
+    )
+    x, module_h = _module_px_from_left(horizontal)
+    module_v = _module_px_from_top(vertical)
+    margin_px = round(1.0 / 25.4 * printer.dpi)
+    assert x == margin_px + 1 * module_h  # outer margin + 1 module quiet zone
+    assert module_h > module_v
+    assert module_h >= 3
+    # The caption is on the right half, inside the margin.
+    gray = horizontal.convert("L")
+    right = gray.crop((printer.width_px // 2, 0, printer.width_px, printer.height_px))
+    assert right.getextrema()[0] == 0
+    assert all(
+        gray.getpixel((xx, yy)) == 255
+        for xx in range(printer.width_px - margin_px, printer.width_px)
+        for yy in range(printer.height_px)
+    )
+
+
+def test_qr_caption_left_mirrors_the_layout():
+    printer, _ = make_printer()
+    img = printer.build_qrcode_with_text_image(
+        QR_URL, text=QR_CAPTION, ecc_level="L", text_position="left",
+        margin_mm=1.0, border=1,
+    )
+    flipped = img.transpose(Image.FLIP_LEFT_RIGHT)
+    # Mirrored, the QR's right edge is a finder-pattern column next to the margin.
+    x, module = _module_px_from_left(flipped)
+    assert module >= 3
+    assert x <= round(1.0 / 25.4 * printer.dpi) + module
+
+
+def test_qr_smaller_quiet_zone_gives_bigger_qr():
+    printer, _ = make_printer()
+    q4 = printer.build_qrcode_with_text_image(QR_URL, text="cap", ecc_level="L", border=4)
+    q1 = printer.build_qrcode_with_text_image(QR_URL, text="cap", ecc_level="L", border=1)
+    assert _module_px_from_top(q1) > _module_px_from_top(q4)
+
+
+def test_qr_margin_mm_grows_captionless_qr():
+    printer, _ = make_printer()
+    default = printer.build_qrcode_image(QR_URL, ecc_level="L", border=1)
+    tight = printer.build_qrcode_image(QR_URL, ecc_level="L", border=1, margin_mm=0.5)
+    assert _module_px_from_top(tight) > _module_px_from_top(default)
+
+
+def test_qr_default_margin_is_unchanged_8_dots():
+    """No margin_mm keeps the old fixed 8-dot margin (1 mm at 203 dpi)."""
+    printer, _ = make_printer()
+    a = printer.build_qrcode_with_text_image(QR_URL, text=QR_CAPTION)
+    b = printer.build_qrcode_with_text_image(QR_URL, text=QR_CAPTION, margin_mm=1.0)
+    assert list(a.getdata()) == list(b.getdata())
+
+
+def test_qr_auto_position_depends_on_label_shape():
+    wide, _ = make_printer()  # 57x32
+    tall = TSPLPrinter(connection=None, label_width_mm=30, label_height_mm=60, dpi=203)
+    assert wide._resolve_qr_text_position("auto") == "right"
+    assert tall._resolve_qr_text_position("auto") == "bottom"
+    a = wide.build_qrcode_with_text_image("x", text="cap", text_position="auto")
+    b = wide.build_qrcode_with_text_image("x", text="cap", text_position="right")
+    assert list(a.getdata()) == list(b.getdata())
+
+
+def test_qr_unknown_text_position_raises():
+    printer, _ = make_printer()
+    with pytest.raises(ValueError):
+        printer.build_qrcode_with_text_image("x", text="cap", text_position="diagonal")
+
+
+def test_qr_side_by_side_overlong_caption_stays_in_its_box():
+    """A caption that cannot fit even at the minimum size is cut at its box and
+    never draws over the QR."""
+    printer = TSPLPrinter(connection=None, label_width_mm=30, label_height_mm=30, dpi=203)
+
+    def qr_side(caption):
+        img = printer.build_qrcode_with_text_image(
+            "x", text=caption, text_position="left", margin_mm=0, border=0
+        )
+        # The QR takes at least the right 40% of a square label.
+        return list(img.crop((printer.width_px - 90, 0, printer.width_px, printer.height_px)).getdata())
+
+    assert qr_side("W" * 200) == qr_side("a")
+
+
+def test_print_qrcode_with_text_passes_layout_options():
+    printer, con = make_printer()
+    printer.print_qrcode_with_text(
+        "x", text="cap", text_position="right", border=1, margin_mm=0.5
+    )
+    assert "BITMAP " in _joined(con)

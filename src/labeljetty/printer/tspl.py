@@ -12,6 +12,27 @@ DEFAULT_FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 # free of any internal dependency.
 JobType = Literal["png", "pdf", "text", "markdown", "barcode", "qrcode"]
 
+# Where a QR code's caption goes relative to the QR. "bottom"/"top" stack them
+# vertically (caption below/above), "right"/"left" put them side by side (caption
+# right of the QR, i.e. QR on the left, and the mirror). "auto" picks "right" on
+# labels clearly wider than tall and "bottom" otherwise.
+QRTextPosition = Literal["bottom", "top", "right", "left", "auto"]
+QR_TEXT_POSITIONS: tuple[str, ...] = ("bottom", "top", "right", "left", "auto")
+
+# Outer margin of QR labels when no ``margin_mm`` is given (the historical fixed
+# value; 1 mm at 203 dpi). Kept as the default so existing labels do not change.
+QR_DEFAULT_MARGIN_PX = 8
+# Minimum white space between the QR's dark modules and its caption. The quiet
+# zone counts towards it, so with the default quiet zone of 4 modules this
+# rarely adds anything.
+QR_CAPTION_GAP_MM = 1.0
+# "auto" text position: side by side once the label is at least this much wider
+# than tall.
+QR_AUTO_HORIZONTAL_RATIO = 1.5
+# Side by side: the QR takes at most this share of the usable width, so the
+# caption keeps some room on square labels.
+QR_SIDE_MAX_WIDTH_FRACTION = 0.6
+
 
 class TSPLPrinterStatusMessage(BaseModel):
     """Decoded printer status, parsed from the single byte returned by the TSPL
@@ -1045,6 +1066,17 @@ class TSPLPrinter:
         size = module_px * qr.width
         return qr.resize((size, size), Image.NEAREST)
 
+    def _qr_margin_px(self, margin_mm: Optional[float]) -> int:
+        """Outer QR label margin in dots: ``margin_mm`` converted, or the default.
+
+        Clamped so the usable area never collapses below 1 dot.
+        """
+        if margin_mm is None:
+            margin_px = QR_DEFAULT_MARGIN_PX
+        else:
+            margin_px = max(0, round((float(margin_mm) / 25.4) * self.dpi))
+        return min(margin_px, (self.width_px - 1) // 2, (self.height_px - 1) // 2)
+
     def print_qrcode(
         self,
         data: str,
@@ -1055,6 +1087,7 @@ class TSPLPrinter:
         border: int = 4,
         rotation: int = 0,
         copies: int = 1,
+        margin_mm: Optional[float] = None,
     ):
         """
         Print a QR code, scaled to fill the label and centered.
@@ -1069,13 +1102,17 @@ class TSPLPrinter:
             x, y: Top-left position in pixels (default: centered).
             ecc_level: Error correction level "L" / "M" / "Q" / "H".
             scale: Fraction of the smaller label dimension to fill (0–1, default 0.9).
+                Ignored when ``margin_mm`` is given.
             border: Quiet-zone width in modules (default 4, the spec minimum).
             rotation: 0/90/180/270 degrees.
             copies: Number of labels to print.
+            margin_mm: Outer margin in mm. When given, the QR fills the smaller
+                label dimension minus this margin on both sides (instead of
+                ``scale``).
         """
         canvas = self.build_qrcode_image(
             data, x=x, y=y, ecc_level=ecc_level, scale=scale, border=border,
-            rotation=rotation,
+            rotation=rotation, margin_mm=margin_mm,
         )
         self._render_and_print_image(canvas, 0, 0, copies=copies)
 
@@ -1088,9 +1125,14 @@ class TSPLPrinter:
         scale: float = 0.9,
         border: int = 4,
         rotation: int = 0,
+        margin_mm: Optional[float] = None,
     ) -> Image.Image:
         """Render a centered QR to a full label image (no print). See ``print_qrcode``."""
-        target = max(1, int(min(self.width_px, self.height_px) * scale))
+        if margin_mm is not None:
+            margin = self._qr_margin_px(margin_mm)
+            target = max(1, min(self.width_px, self.height_px) - 2 * margin)
+        else:
+            target = max(1, int(min(self.width_px, self.height_px) * scale))
         qr_img = self._scaled_qr(data, ecc_level, target, border)
         if rotation in (90, 180, 270):
             qr_img = qr_img.rotate(-rotation, expand=True)
@@ -1165,59 +1207,144 @@ class TSPLPrinter:
         self,
         qr_data: str,
         text: str = None,
-        text_position: str = "bottom",
+        text_position: QRTextPosition = "bottom",
         ecc_level: str = "M",
         font_size: int = None,
         font_path: str = DEFAULT_FONT_PATH,
         border: int = 4,
         copies: int = 1,
+        margin_mm: Optional[float] = None,
     ):
         """
         Print a QR code with a text caption, both scaled to the label.
 
         The QR fills the area not used by the text; the caption is sized to fit
-        the label width (or fixed via ``font_size``). Everything is rendered to a
+        its area (or fixed via ``font_size``). Everything is rendered to a
         bitmap and printed through the shared image pipeline. With no ``text``
         this behaves like :meth:`print_qrcode`.
 
         Args:
             qr_data: Data to encode (text / URL / asset id).
             text: Caption to display (default: None).
-            text_position: "top" or "bottom" (default: "bottom").
+            text_position: Where the caption goes (default: "bottom"):
+                "bottom" / "top": caption below / above the QR, on one line
+                sized to the label width.
+                "right" / "left": caption right / left of the QR. The QR is as
+                tall as the label allows, the caption fills the remaining width,
+                wrapped over several lines with the largest font that fits,
+                vertically centered.
+                "auto": "right" on labels at least 1.5 times wider than tall,
+                else "bottom".
             ecc_level: Error correction level "L" / "M" / "Q" / "H".
-            font_size: Fixed caption font size in px (default: auto-fit to width).
-            border: QR quiet-zone width in modules.
+            font_size: Fixed caption font size in px (default: auto-fit).
+            border: QR quiet-zone width in modules (default 4).
             copies: Number of labels to print.
+            margin_mm: Outer margin in mm (default: 8 dots, 1 mm at 203 dpi).
         """
         if not text:
             return self.print_qrcode(
-                qr_data, ecc_level=ecc_level, border=border, copies=copies
+                qr_data, ecc_level=ecc_level, border=border, copies=copies,
+                margin_mm=margin_mm,
             )
         canvas = self.build_qrcode_with_text_image(
             qr_data, text=text, text_position=text_position, ecc_level=ecc_level,
             font_size=font_size, font_path=font_path, border=border,
+            margin_mm=margin_mm,
         )
         self._render_and_print_image(canvas, 0, 0, copies=copies)
+
+    def _resolve_qr_text_position(self, text_position: Optional[str]) -> str:
+        """Validate a caption position and resolve ``"auto"`` for this label."""
+        position = (text_position or "bottom").lower()
+        if position not in QR_TEXT_POSITIONS:
+            raise ValueError(
+                f"Unknown QR text position {text_position!r}; "
+                f"expected one of {', '.join(QR_TEXT_POSITIONS)}"
+            )
+        if position == "auto":
+            wide = self.width_px >= QR_AUTO_HORIZONTAL_RATIO * self.height_px
+            return "right" if wide else "bottom"
+        return position
+
+    def _qr_caption_gap_px(self, border: int, module_px: int) -> int:
+        """Extra dots between QR and caption so at least ``QR_CAPTION_GAP_MM`` of
+        white separates the dark modules from the text (the quiet zone counts)."""
+        min_gap = round((QR_CAPTION_GAP_MM / 25.4) * self.dpi)
+        return max(0, min_gap - border * module_px)
+
+    def _fit_wrapped_text(
+        self,
+        draw,
+        text: str,
+        max_w: int,
+        max_h: int,
+        font_path: str,
+        font_size: Optional[int] = None,
+        min_size: int = 8,
+    ) -> tuple[ImageFont.FreeTypeFont, List[str], int, int]:
+        """Wrap ``text`` into a ``max_w`` × ``max_h`` box with the largest font that fits.
+
+        Explicit line breaks are kept, long lines are word-wrapped (see
+        :meth:`_wrap_to_width`). With ``font_size`` the size is fixed and only the
+        wrapping is done. Returns ``(font, lines, line_height, block_height)``;
+        ``line_height`` includes the line spacing.
+        """
+        paragraphs = [" ".join(p.split()) for p in text.splitlines()] or [""]
+
+        def layout(size: int):
+            font = ImageFont.truetype(font_path, size)
+            ascent, descent = font.getmetrics()
+            line_h = ascent + descent + max(1, size // 10)
+            lines: List[str] = []
+            for paragraph in paragraphs:
+                lines.extend(self._wrap_to_width(draw, paragraph, font, max_w))
+            widest = max(int(draw.textlength(line, font=font)) for line in lines)
+            block_h = len(lines) * line_h - max(1, size // 10)
+            return font, lines, line_h, block_h, widest
+
+        if font_size is None:
+            lo, hi, best = min_size, max(min_size, max_h), min_size
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                _, _, _, block_h, widest = layout(mid)
+                if block_h <= max_h and widest <= max_w:
+                    best = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            font_size = best
+        font, lines, line_h, block_h, _ = layout(font_size)
+        return font, lines, line_h, block_h
 
     def build_qrcode_with_text_image(
         self,
         qr_data: str,
         text: str = None,
-        text_position: str = "bottom",
+        text_position: QRTextPosition = "bottom",
         ecc_level: str = "M",
         font_size: int = None,
         font_path: str = DEFAULT_FONT_PATH,
         border: int = 4,
+        margin_mm: Optional[float] = None,
     ) -> Image.Image:
         """Render a QR + caption to a full label image (no print). See ``print_qrcode_with_text``."""
         if not text:
-            return self.build_qrcode_image(qr_data, ecc_level=ecc_level, border=border)
+            return self.build_qrcode_image(
+                qr_data, ecc_level=ecc_level, border=border, margin_mm=margin_mm
+            )
+
+        position = self._resolve_qr_text_position(text_position)
+        margin = self._qr_margin_px(margin_mm)
+        qr = self._qr_image(qr_data, ecc_level, border)
+        if position in ("left", "right"):
+            return self._build_qr_side_by_side(
+                qr, text, position, margin, border, font_size, font_path
+            )
 
         # Caption is a single line; flatten any newlines so PIL's textlength()
         # (used to fit and to place the caption) never sees multiline text (#5).
         text = " ".join(text.split())
 
-        margin = 8
         canvas = Image.new("1", (self.width_px, self.height_px), 1)
         draw = ImageDraw.Draw(canvas)
         avail_w = max(1, self.width_px - 2 * margin)
@@ -1231,14 +1358,18 @@ class TSPLPrinter:
         ascent, descent = font.getmetrics()
         text_h = ascent + descent
 
-        # QR fills the remaining square area.
+        # QR fills the remaining square area, keeping a small gap to the caption.
         qr_area_h = self.height_px - 2 * margin - text_h
-        qr_target = max(1, min(avail_w, qr_area_h))
-        qr_img = self._scaled_qr(qr_data, ecc_level, qr_target, border)
+        module_px = max(1, min(avail_w, qr_area_h) // qr.width)
+        gap = self._qr_caption_gap_px(border, module_px)
+        qr_area_h -= gap
+        module_px = max(1, min(avail_w, qr_area_h) // qr.width)
+        size = module_px * qr.width
+        qr_img = qr.resize((size, size), Image.NEAREST)
 
-        if text_position == "top":
+        if position == "top":
             text_y = margin
-            qr_top = margin + text_h
+            qr_top = margin + text_h + gap
         else:
             qr_top = margin
             text_y = self.height_px - margin - text_h
@@ -1252,4 +1383,59 @@ class TSPLPrinter:
             (max(0, (self.width_px - text_w) // 2), text_y), text, font=font, fill=0
         )
 
+        return canvas
+
+    def _build_qr_side_by_side(
+        self,
+        qr: Image.Image,
+        text: str,
+        position: str,
+        margin: int,
+        border: int,
+        font_size: Optional[int],
+        font_path: str,
+    ) -> Image.Image:
+        """QR and caption next to each other (``position`` = side of the caption).
+
+        The QR is as tall as the label minus the margins (at most
+        ``QR_SIDE_MAX_WIDTH_FRACTION`` of the usable width, so the caption keeps
+        some room on square labels) and sits against the outer margin; the
+        caption is wrapped and auto-sized into the remaining box, vertically
+        centered and aligned towards the QR.
+        """
+        canvas = Image.new("1", (self.width_px, self.height_px), 1)
+        avail_w = max(1, self.width_px - 2 * margin)
+        avail_h = max(1, self.height_px - 2 * margin)
+
+        target = min(avail_h, int(avail_w * QR_SIDE_MAX_WIDTH_FRACTION))
+        module_px = max(1, target // qr.width)
+        size = module_px * qr.width
+        qr_img = qr.resize((size, size), Image.NEAREST)
+        gap = self._qr_caption_gap_px(border, module_px)
+
+        box_w = max(1, avail_w - size - gap)
+        box_h = avail_h
+        if position == "right":
+            qr_x = margin
+            box_x = margin + size + gap
+        else:
+            qr_x = self.width_px - margin - size
+            box_x = margin
+        canvas.paste(qr_img, (max(0, qr_x), max(0, (self.height_px - size) // 2)))
+
+        # Draw the caption on its own box-sized image, so text that cannot fit
+        # even at the minimum size is cut at the box instead of running into the
+        # QR or the margin.
+        box = Image.new("1", (box_w, box_h), 1)
+        draw = ImageDraw.Draw(box)
+        font, lines, line_h, block_h = self._fit_wrapped_text(
+            draw, text, box_w, box_h, font_path, font_size=font_size
+        )
+        block_w = max(int(draw.textlength(line, font=font)) for line in lines)
+        x0 = 0 if position == "right" else max(0, box_w - block_w)
+        y = max(0, (box_h - block_h) // 2)
+        for line in lines:
+            draw.text((x0, y), line, font=font, fill=0)
+            y += line_h
+        canvas.paste(box, (box_x, margin))
         return canvas

@@ -22,7 +22,8 @@ PDFs, text, markdown, barcodes and QR codes, plus an optional, self-contained
   button. Optional and invisible until you configure it.
 - **Direct USB** to TSPL printers - minimal dependencies, no CUPS.
 - Print **PNG, PDF, text, markdown, barcodes** (Code128/EAN/UPC/Code39/...) and **QR codes**, plus
-  composite barcode/QR + text labels.
+  composite barcode/QR + text labels (QR caption below, above or
+  [beside the code](docs/advanced-usage.md#qr-code-layout), with adjustable margin and quiet zone).
 - **[Auto-fit rendering](docs/advanced-usage.md#text-rendering--auto-fit)** - text, markdown and QR
   scale to the label automatically; no guessing font sizes.
 - Configurable **label size & DPI**, with named **[profiles](docs/configuration.md)** for your stock.

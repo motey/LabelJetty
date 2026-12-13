@@ -18,7 +18,12 @@ from pydantic import BaseModel, Field
 
 from labeljetty.service.worker import PrintServiceManager, WorkerStatusResponse
 from labeljetty.core.db import get_session, PrintJob
-from labeljetty.printer import JobType, TSPLPrinter, TSPLPrinterStatusMessage
+from labeljetty.printer import (
+    JobType,
+    QRTextPosition,
+    TSPLPrinter,
+    TSPLPrinterStatusMessage,
+)
 from labeljetty.printer.render import render_label_png_bytes
 from labeljetty.web.auth import require_access
 from labeljetty.config import Config, get_config
@@ -91,6 +96,27 @@ class QRCodePrintRequest(LabelOptions):
     ecc_level: str = "M"
     text: Optional[str] = Field(
         default=None, description="Optional human text printed alongside the QR code."
+    )
+    text_position: QRTextPosition = Field(
+        default="bottom",
+        description="Where the caption goes: 'bottom' or 'top' (one line below or "
+        "above the QR), 'right' or 'left' (QR as tall as the label, caption wrapped "
+        "and auto-sized beside it), or 'auto' ('right' on labels at least 1.5 times "
+        "wider than tall, else 'bottom'). Ignored without a caption.",
+    )
+    margin_mm: Optional[float] = Field(
+        default=None,
+        ge=0,
+        le=10,
+        description="Blank outer margin in mm. Default: 8 dots (1 mm at 203 dpi) "
+        "with a caption; without a caption the QR fills 90% of the shorter label side.",
+    )
+    quiet_zone: int = Field(
+        default=4,
+        ge=0,
+        le=4,
+        description="White border around the QR in modules. 4 is the spec value; "
+        "1 or 2 usually scans fine on a white label and gives a bigger QR.",
     )
 
 
@@ -257,6 +283,9 @@ async def print_qrcode(
             "data": body.data,
             "ecc_level": body.ecc_level,
             "text": body.text,
+            "text_position": body.text_position,
+            "margin_mm": body.margin_mm,
+            "quiet_zone": body.quiet_zone,
         },
     )
 
