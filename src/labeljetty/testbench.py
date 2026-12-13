@@ -248,6 +248,19 @@ def main(argv=None) -> int:
     p_qr.add_argument("data")
     p_qr.add_argument("--ecc", default="M", dest="ecc_level")
     p_qr.add_argument("--text", default=None, help="Optional human-readable text.")
+    p_qr.add_argument(
+        "--position", default="bottom", dest="text_position",
+        choices=["bottom", "top", "right", "left", "auto"],
+        help="Caption position relative to the QR (default: bottom).",
+    )
+    p_qr.add_argument(
+        "--margin-mm", type=float, default=None,
+        help="Outer margin in mm (default: 8 dots, 1 mm at 203 dpi).",
+    )
+    p_qr.add_argument(
+        "--quiet-zone", type=int, default=4, choices=range(0, 5), metavar="0-4",
+        help="QR quiet zone in modules (default: 4).",
+    )
 
     args = parser.parse_args(argv)
 
@@ -296,10 +309,15 @@ def main(argv=None) -> int:
     elif cmd == "qrcode":
         if args.text:
             printer.print_qrcode_with_text(
-                args.data, text=args.text, ecc_level=args.ecc_level
+                args.data, text=args.text, text_position=args.text_position,
+                ecc_level=args.ecc_level, border=args.quiet_zone,
+                margin_mm=args.margin_mm,
             )
         else:
-            printer.print_qrcode(args.data, ecc_level=args.ecc_level)
+            printer.print_qrcode(
+                args.data, ecc_level=args.ecc_level, border=args.quiet_zone,
+                margin_mm=args.margin_mm,
+            )
     else:  # pragma: no cover - argparse enforces valid commands
         parser.error(f"Unknown command: {cmd}")
 

@@ -117,7 +117,8 @@ dither → pad width to a multiple of 8 → emit `SIZE` / `CLS` / `BITMAP` / `PR
 - **PDF** is rendered with [`pypdfium2`](https://github.com/pypdfium2-team/pypdfium2) - no system
   dependencies.
 - **QR codes** are rendered to a bitmap with [`segno`](https://github.com/heuer/segno), scaled to
-  fill the label and centered (optionally with an auto-sized caption) - also zero system deps.
+  fill the label and centered (optionally with an auto-sized caption below, above or beside
+  it, with configurable margin and quiet zone) - also zero system deps.
 - **Barcodes** use `python-barcode` (Code128, EAN, UPC, Code39, ...).
 - **Text & markdown** auto-fit to the label by default (see
   [auto-fit](advanced-usage.md#text-rendering--auto-fit)); markdown keeps `#`/`##` headings

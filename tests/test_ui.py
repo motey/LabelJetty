@@ -108,6 +108,55 @@ def test_preview_file_job_without_file_shows_error(client):
     assert "Choose a file" in resp.text
 
 
+def test_preview_qrcode_side_by_side(client):
+    resp = client.post(
+        "/ui/preview",
+        data={
+            "job_type": "qrcode",
+            "data": "https://example.com",
+            "text": "cap",
+            "text_position": "right",
+            "margin_mm": "1",
+            "quiet_zone": "1",
+        },
+    )
+    assert resp.status_code == 200
+    assert "data:image/png;base64," in resp.text
+
+
+def test_preview_qrcode_blank_margin_uses_default(client):
+    # An empty number field is submitted as "" and must mean "default".
+    resp = client.post(
+        "/ui/preview",
+        data={"job_type": "qrcode", "data": "x", "text": "cap", "margin_mm": ""},
+    )
+    assert resp.status_code == 200
+    assert "data:image/png;base64," in resp.text
+
+
+@pytest.mark.parametrize(
+    "extra,message",
+    [
+        ({"text_position": "diagonal"}, "caption position"),
+        ({"quiet_zone": "9"}, "Quiet zone"),
+        ({"margin_mm": "20"}, "Margin"),
+    ],
+)
+def test_preview_qrcode_invalid_layout_shows_error(client, extra, message):
+    resp = client.post(
+        "/ui/preview", data={"job_type": "qrcode", "data": "x", "text": "cap", **extra}
+    )
+    assert resp.status_code == 200
+    assert message in resp.text
+    assert "data:image/png;base64," not in resp.text
+
+
+def test_index_shows_qrcode_layout_fields(client):
+    html = client.get("/").text
+    for name in ('name="text_position"', 'name="margin_mm"', 'name="quiet_zone"'):
+        assert name in html
+
+
 # --------------------------------------------------------------------------- #
 #  Print (enqueue) + fragments
 # --------------------------------------------------------------------------- #
@@ -115,6 +164,38 @@ def test_ui_print_enqueues_and_triggers_refresh(client, worker_running):
     resp = client.post("/ui/print", data={"job_type": "text", "text": "hi"})
     assert resp.status_code == 200
     assert resp.headers.get("HX-Trigger") == "jobsChanged"
+
+
+def test_ui_print_qrcode_stores_layout_options(client, worker_running):
+    from labeljetty.core.db import PrintJob, get_session
+    from sqlmodel import select
+
+    resp = client.post(
+        "/ui/print",
+        data={
+            "job_type": "qrcode",
+            "data": "x",
+            "text": "cap",
+            "text_position": "left",
+            "margin_mm": "0.5",
+            "quiet_zone": "2",
+        },
+    )
+    assert resp.status_code == 200
+    with get_session() as session:
+        job = session.exec(select(PrintJob)).one()
+    assert job.params["text_position"] == "left"
+    assert job.params["margin_mm"] == 0.5
+    assert job.params["quiet_zone"] == 2
+
+
+def test_ui_print_qrcode_invalid_layout_not_enqueued(client, worker_running):
+    resp = client.post(
+        "/ui/print", data={"job_type": "qrcode", "data": "x", "quiet_zone": "7"}
+    )
+    assert resp.status_code == 200
+    assert "Quiet zone" in resp.text
+    assert resp.headers.get("HX-Trigger") is None
 
 
 def test_ui_print_file_job_without_file_errors(client, worker_running):

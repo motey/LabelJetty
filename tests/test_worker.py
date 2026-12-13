@@ -45,6 +45,37 @@ def test_dispatch_routes_to_correct_method(job, method):
     getattr(printer, method).assert_called_once()
 
 
+def test_dispatch_qrcode_passes_layout_options():
+    printer = MagicMock()
+    job = PrintJob(
+        job_type="qrcode",
+        params={
+            "data": "x",
+            "text": "cap",
+            "text_position": "right",
+            "margin_mm": 0.5,
+            "quiet_zone": 1,
+        },
+    )
+    PrintService._dispatch(printer, job)
+    kwargs = printer.print_qrcode_with_text.call_args.kwargs
+    assert kwargs["text_position"] == "right"
+    assert kwargs["margin_mm"] == 0.5
+    assert kwargs["border"] == 1
+
+
+def test_dispatch_old_qrcode_job_uses_defaults():
+    """Jobs stored before the layout options existed print as before."""
+    printer = MagicMock()
+    PrintService._dispatch(
+        printer, PrintJob(job_type="qrcode", params={"data": "x", "text": "cap"})
+    )
+    kwargs = printer.print_qrcode_with_text.call_args.kwargs
+    assert kwargs["text_position"] == "bottom"
+    assert kwargs["margin_mm"] is None
+    assert kwargs["border"] == 4
+
+
 def test_dispatch_unknown_type_raises():
     with pytest.raises(ValueError):
         PrintService._dispatch(MagicMock(), PrintJob(job_type="bogus"))

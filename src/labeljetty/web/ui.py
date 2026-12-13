@@ -38,6 +38,7 @@ from labeljetty.core.db import (
     clear_setting_overrides,
 )
 from labeljetty.printer import JobType
+from labeljetty.printer.tspl import QR_TEXT_POSITIONS
 from labeljetty.printer.render import render_label_png_bytes
 from labeljetty.service.worker import PrintServiceManager
 from labeljetty.core.logging import get_logger
@@ -97,11 +98,18 @@ def _build_params(
     page: str,
     image_fit: str,
     rotate: int = 0,
+    text_position: str = "bottom",
+    margin_mm: Optional[float] = None,
+    quiet_zone: int = 4,
 ) -> dict:
     """Assemble the type-specific ``params`` dict from the shared form fields.
 
     ``rotate`` (0/90/180/270°, clockwise) is carried for the content types that
     support it — text, markdown, PDF and images.
+
+    ``text_position``, ``margin_mm`` and ``quiet_zone`` are QR code options,
+    checked against the same ranges as the REST API (a ``ValueError`` is shown
+    inline by the callers).
     """
     if job_type == "text":
         return {"text": text or "", "font_size": font_size, "fit": fit, "rotate": rotate}
@@ -110,7 +118,20 @@ def _build_params(
     if job_type == "barcode":
         return {"data": data or "", "barcode_type": barcode_type, "text": text or None}
     if job_type == "qrcode":
-        return {"data": data or "", "ecc_level": ecc_level, "text": text or None}
+        if text_position not in QR_TEXT_POSITIONS:
+            raise ValueError(f"Unknown caption position: {text_position}")
+        if margin_mm is not None and not 0 <= margin_mm <= 10:
+            raise ValueError("Margin must be between 0 and 10 mm.")
+        if not 0 <= quiet_zone <= 4:
+            raise ValueError("Quiet zone must be between 0 and 4 modules.")
+        return {
+            "data": data or "",
+            "ecc_level": ecc_level,
+            "text": text or None,
+            "text_position": text_position,
+            "margin_mm": margin_mm,
+            "quiet_zone": quiet_zone,
+        }
     if job_type == "pdf":
         return {
             "page": page if page == "all" else int(page or 0),
@@ -188,27 +209,32 @@ async def ui_preview(
     page: Annotated[str, Form()] = "0",
     image_fit: Annotated[str, Form()] = "fit",
     rotate: Annotated[int, Form()] = 0,
+    text_position: Annotated[str, Form()] = "bottom",
+    margin_mm: Annotated[Optional[float], Form()] = None,
+    quiet_zone: Annotated[int, Form()] = 4,
     label_width_mm: Annotated[Optional[int], Form()] = None,
     label_height_mm: Annotated[Optional[int], Form()] = None,
     dpi: Annotated[Optional[int], Form()] = None,
     file: Annotated[Optional[UploadFile], File()] = None,
 ):
     w, h, d = _geometry(label_width_mm, label_height_mm, dpi)
-    params = _build_params(
-        job_type,
-        text=text,
-        data=data,
-        barcode_type=barcode_type,
-        ecc_level=ecc_level,
-        font_size=font_size,
-        fit=fit,
-        page=page,
-        image_fit=image_fit,
-        rotate=rotate,
-    )
-
     tmp_path: Optional[Path] = None
     try:
+        params = _build_params(
+            job_type,
+            text=text,
+            data=data,
+            barcode_type=barcode_type,
+            ecc_level=ecc_level,
+            font_size=font_size,
+            fit=fit,
+            page=page,
+            image_fit=image_fit,
+            rotate=rotate,
+            text_position=text_position,
+            margin_mm=margin_mm,
+            quiet_zone=quiet_zone,
+        )
         if job_type in FILE_JOB_TYPES:
             if file is None or not file.filename:
                 return templates.TemplateResponse(
@@ -261,6 +287,9 @@ async def ui_print(
     page: Annotated[str, Form()] = "0",
     image_fit: Annotated[str, Form()] = "fit",
     rotate: Annotated[int, Form()] = 0,
+    text_position: Annotated[str, Form()] = "bottom",
+    margin_mm: Annotated[Optional[float], Form()] = None,
+    quiet_zone: Annotated[int, Form()] = 4,
     label_width_mm: Annotated[Optional[int], Form()] = None,
     label_height_mm: Annotated[Optional[int], Form()] = None,
     dpi: Annotated[Optional[int], Form()] = None,
@@ -275,19 +304,22 @@ async def ui_print(
         dpi=dpi,
         copies=copies,
     )
-    params = _build_params(
-        job_type,
-        text=text,
-        data=data,
-        barcode_type=barcode_type,
-        ecc_level=ecc_level,
-        font_size=font_size,
-        fit=fit,
-        page=page,
-        image_fit=image_fit,
-        rotate=rotate,
-    )
     try:
+        params = _build_params(
+            job_type,
+            text=text,
+            data=data,
+            barcode_type=barcode_type,
+            ecc_level=ecc_level,
+            font_size=font_size,
+            fit=fit,
+            page=page,
+            image_fit=image_fit,
+            rotate=rotate,
+            text_position=text_position,
+            margin_mm=margin_mm,
+            quiet_zone=quiet_zone,
+        )
         input_file_name = None
         if job_type in FILE_JOB_TYPES:
             if file is None or not file.filename:
