@@ -35,9 +35,7 @@ def test_basic_commands():
     printer.cls()
     printer.formfeed()
     printer.print_label(copies=3)
-    assert "CLS\n" in con.sent
-    assert "FORMFEED\n" in con.sent
-    assert "PRINT 3\n" in con.sent
+    assert con.wire == [b"CLS\n", b"FORMFEED\n", b"PRINT 3\n"]
 
 
 def test_set_size_uses_mm():

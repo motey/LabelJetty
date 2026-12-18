@@ -12,20 +12,28 @@
   </div>
 
   <div class="status-card">
-    <div class="k">Printer</div>
+    <div class="k">Printer <span class="badge queued">{{ printer_language | upper }}</span></div>
     <div class="v">
       {% if not printer_reachable %}
         <span style="color:var(--err)">unreachable</span>
+      {% elif printer_busy %}
+        <span style="color:var(--accent)">printing</span>
       {% elif not printer_supported %}
         <span style="color:var(--ok)">ready</span>
       {% elif printer_status and printer_status.ready and not printer_status.error %}
         <span style="color:var(--ok)">ready</span>
+      {% elif printer_status and printer_status.printing and not printer_status.error %}
+        <span style="color:var(--accent)">printing</span>
       {% else %}
         <span style="color:var(--warn)">attention</span>
       {% endif %}
     </div>
     {% if not printer_reachable %}
       <div class="hint">{{ printer_error }}</div>
+    {% elif printer_busy %}
+      <div class="hint">a job is using the printer, so it was not queried
+        {% if printer_status %}· last status ({{ printer_cached_at.strftime("%H:%M:%S") if printer_cached_at else "earlier" }}):
+          {{ printer_status.error_message() or "ok" }}{% endif %}</div>
     {% elif not printer_supported %}
       <div class="hint">status not reported by this printer (printing still works)</div>
     {% elif printer_status %}
@@ -35,6 +43,10 @@
         {% if printer_status.ribbon_empty %}ribbon out · {% endif %}
         {% if printer_status.paper_jam %}jam · {% endif %}
         {% if printer_status.paused %}paused · {% endif %}
+        {% if printer_status.buffer_full %}buffer full · {% endif %}
+        {% if printer_status.over_temperature %}head too hot · {% endif %}
+        {% if printer_status.corrupt_ram %}memory error · {% endif %}
+        {% if printer_status.printing and not printer_status.error %}busy · {% endif %}
         {% if printer_status.ready and not printer_status.error %}ok{% endif %}
       </div>
     {% endif %}

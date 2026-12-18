@@ -10,10 +10,10 @@ direct-thermal label printers LabelJetty targets.
 
 ## What to look for
 
-LabelJetty needs a **USB label printer that speaks TSPL** (~203 dpi is typical). The reference
-device is a **Vretti 420B** (USB id `2d37:62de`), which is a Zhuhai **Poskey**-class OEM - the
-same internals are sold under many brand names. Any printer that genuinely accepts TSPL over USB
-*should* work; only the Vretti 420B is verified so far. If you try another model, please report
+LabelJetty needs a **USB label printer that speaks TSPL or ZPL** (~203 dpi is typical). The
+reference device is a **Vretti 420B** (USB id `2d37:62de`), which is a Zhuhai **Poskey**-class
+OEM - the same internals are sold under many brand names. Any printer that genuinely accepts
+TSPL or ZPL over USB *should* work; only the Vretti 420B in TSPL mode is verified so far. If you try another model, please report
 back in an [issue](../../issues) - that's how the supported list grows.
 
 Notes from the quick search:
@@ -25,6 +25,12 @@ Notes from the quick search:
   brands. Prefer a **USB** variant (Bluetooth/Wi-Fi-only models are not what LabelJetty drives).
 - Cheap clones are often **write-only for status** - they print fine but never answer status
   queries (see [Configuration → Status reading is optional](configuration.md#status-reading-is-optional)).
+- **Some 420B units speak ZPL instead of TSPL.** Many of them can switch emulation, and a unit can
+  end up in ZPL mode (for example an Xprinter-type "420B", same USB id `2d37:62de`, firmware
+  `V1.037`). In ZPL mode it silently ignores TSPL - nothing prints and nothing errors. Set
+  `PRINTER_LANGUAGE=zpl` for such a printer; the **Check printer language** button on the status
+  card (or `labeljetty-testbench identify`) tells you whether the printer answers in ZPL.
+  LabelJetty never switches the printer's language itself.
 
 ## Rough regional availability
 

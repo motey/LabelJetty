@@ -1,4 +1,3 @@
-from operator import is_
 from typing import Optional, Dict, Literal
 from sqlmodel import select
 import time
@@ -10,14 +9,25 @@ import psutil
 from sqlalchemy.sql.operators import is_
 from pydantic import BaseModel
 
-from labeljetty.core.db import get_session, PrintJob, WorkerStatus, init_db
-from labeljetty.printer import TSPLPrinter, TSPLPrinterConnectionUSB
+from labeljetty.core.db import (
+    get_session,
+    PrintJob,
+    WorkerStatus,
+    init_db,
+    save_printer_status,
+)
+from labeljetty.core.device_lock import print_job_marker, printer_device_lock
+from labeljetty.printer import LabelPrinter
 from labeljetty.core.logging import get_logger
 
 from labeljetty.config import get_config, reload_config
 
 config = get_config()
 log = get_logger()
+
+# How long a job waits for the printer lock. Web status probes hold it for a
+# second or two; anything longer means something else is stuck on the device.
+DEVICE_LOCK_WAIT_S = 30.0
 
 
 # Response Models
@@ -220,7 +230,6 @@ class PrintService:
 
     def print_job(self, job: PrintJob):
         """Execute a print job by dispatching on its type."""
-        con = None
         try:
             job.started_at = datetime.now()
             self.save_print_job(job)
@@ -228,38 +237,64 @@ class PrintService:
             # This worker is a separate process, so settings changed via the web
             # UI don't reach it through reload_config() there. Refresh from the DB
             # overlay per job (jobs are human-paced — the extra read is negligible)
-            # so the printer selector and geometry defaults stay current.
+            # so the printer selector, printer language and geometry defaults
+            # stay current without a restart.
             reload_config()
 
+            # Own the USB device for the whole job. The job marker tells web
+            # status probes that a job (not another probe) holds the device, so
+            # they skip it and show the status cached below.
+            with print_job_marker(), printer_device_lock(
+                timeout_s=DEVICE_LOCK_WAIT_S
+            ) as acquired:
+                if not acquired:
+                    raise RuntimeError(
+                        "Printer device is busy (lock held for more than "
+                        f"{DEVICE_LOCK_WAIT_S:.0f} s)"
+                    )
+                self._print_locked(job)
+
+        except Exception as e:
+            log.error(f"Print job failed: {e}")
+            job.error = str(e)
+        finally:
+            job.finished_at = datetime.now()
+            self.save_print_job(job)
+
+    def _print_locked(self, job: PrintJob):
+        """Open the printer, print ``job``, record the final status, release."""
+        con = None
+        try:
             con = config.get_printer_connection()
             con.connect()
-            printer = TSPLPrinter(
-                connection=con,
-                label_width_mm=job.label_width_mm or config.DEFAULT_LABEL_WIDTH_MM,
-                label_height_mm=job.label_height_mm or config.DEFAULT_LABEL_HEIGHT_MM,
-                dpi=job.dpi or config.DEFAULT_DPI,
+            printer = config.create_printer(
+                con,
+                label_width_mm=job.label_width_mm,
+                label_height_mm=job.label_height_mm,
+                dpi=job.dpi,
             )
 
             printer.wait_until_ready(timeout=60)
             self._dispatch(printer, job)
             printer.wait_until_ready(10)
 
-            job.printer_status_on_finished = printer.get_status()
-            job.error = printer.get_error_message()
-
-        except Exception as e:
-            log.error(f"Print job failed: {e}")
-            job.error = str(e)
+            # Read the status once and derive the error message from that same
+            # reading: two queries could disagree (and cost two round trips).
+            status = printer.get_status()
+            job.printer_status_on_finished = status
+            job.error = printer.get_error_message(status) if status else None
+            try:
+                save_printer_status(status, printer.language)
+            except Exception as e:  # the cache is a nicety, never fail the job
+                log.warning(f"Could not cache printer status: {e}")
         finally:
             # Release the USB device so status probes / the next job can claim it.
             if con is not None:
                 con.disconnect()
-            job.finished_at = datetime.now()
-            self.save_print_job(job)
 
     @staticmethod
-    def _dispatch(printer: TSPLPrinter, job: PrintJob):
-        """Route a job to the matching TSPLPrinter renderer."""
+    def _dispatch(printer: LabelPrinter, job: PrintJob):
+        """Route a job to the matching LabelPrinter renderer."""
         params: dict = job.params or {}
         copies: int = job.copies or 1
         job_type = job.job_type
@@ -293,7 +328,10 @@ class PrintService:
             )
         elif job_type == "markdown":
             printer.print_markdown(
-                params["text"], fit=params.get("fit", "fill"), rotate=rotate
+                params["text"],
+                fit=params.get("fit", "fill"),
+                rotate=rotate,
+                copies=copies,
             )
         elif job_type == "barcode":
             if params.get("text"):

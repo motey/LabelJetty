@@ -2,7 +2,7 @@
 
 <a href="docs/labejetti_screenshot.png"><img src="docs/labejetti_screenshot.png" alt="LabelJetty web UI" align="right" width="250"></a>
 
-**Turn a cheap, USB-only TSPL thermal label printer into a smart, network-accessible label
+**Turn a cheap, USB-only thermal label printer (TSPL or ZPL) into a smart, network-accessible label
 printer** - drive it from your phone, desktop, or another machine over your LAN (a Raspberry Pi
 next to the printer is the classic setup).
 
@@ -20,7 +20,7 @@ PDFs, text, markdown, barcodes and QR codes, plus an optional, self-contained
 - 📦 **[Homebox](docs/advanced-usage.md#homebox-integration) integration** (the headline feature) -
   search your self-hosted inventory and print labels from the UI, or wire up Homebox's own print
   button. Optional and invisible until you configure it.
-- **Direct USB** to TSPL printers - minimal dependencies, no CUPS.
+- **Direct USB** to TSPL or ZPL printers (`PRINTER_LANGUAGE`) - minimal dependencies, no CUPS.
 - Print **PNG, PDF, text, markdown, barcodes** (Code128/EAN/UPC/Code39/...) and **QR codes**, plus
   composite barcode/QR + text labels (QR caption below, above or
   [beside the code](docs/advanced-usage.md#qr-code-layout), with adjustable margin and quiet zone).
@@ -72,8 +72,10 @@ Docker** (PyPI / source) is in [Advanced usage](docs/advanced-usage.md).
   whole web UI are public - fine for a trusted home LAN, but **don't expose it to an untrusted
   network** without turning on [auth](docs/advanced-usage.md#authentication).
 - **Reference hardware is a cheap Vretti 420B** (Poskey-class TSPL, ~203 dpi, `2d37:62de`) - the
-  only verified model. It *should* work with any USB TSPL printer; **feedback / PRs for other
-  printers are welcome** ([issue](../../issues)). See [Hardware](docs/hardware.md) for what to buy.
+  only verified model. ZPL support was built against a 420B clone stuck in ZPL mode and still
+  needs hardware feedback. It *should* work with any USB TSPL or ZPL printer; **feedback / PRs
+  for other printers are welcome** ([issue](../../issues)). See [Hardware](docs/hardware.md) for
+  what to buy.
 - **Many cheap clones are write-only for status** - they print fine but always report "ready".
   Printing is unaffected ([details](docs/configuration.md#status-reading-is-optional)).
 
@@ -81,11 +83,11 @@ Docker** (PyPI / source) is in [Advanced usage](docs/advanced-usage.md).
 
 The itch behind this is **printing labels for a self-hosted
 [Homebox](https://github.com/sysadminsmedia/homebox) inventory** (a QR + name/asset id, from a
-phone) - but Homebox is a clean, optional module on top of a **general-purpose TSPL printer
+phone) - but Homebox is a clean, optional module on top of a **general-purpose label printer
 service** that's just as useful on its own. Guiding principles:
 
-- **No CUPS wrapper** - a single thermal printer doesn't need a spooler and PPDs; raw TSPL over USB
-  is simpler and behaves the same everywhere.
+- **No CUPS wrapper** - a single thermal printer doesn't need a spooler and PPDs; raw TSPL/ZPL over
+  USB is simpler and behaves the same everywhere.
 - **Lowest dependency cost** - pure-wheel libraries only (`pypdfium2`, `segno`, ...), no system
   print stack; runs happily on a Pi.
 - **Generic core, optional integrations** - the service knows nothing about Homebox until you

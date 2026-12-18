@@ -281,3 +281,23 @@ def test_version_endpoint(client):
 def test_version_endpoint_is_public(client, protected):
     # The footer (incl. the login page) needs it without a credential.
     assert client.get("/api/version").status_code == 200
+
+
+@pytest.mark.parametrize("barcode_type,data", [("93", "ABC"), ("128M", "!104ABC")])
+def test_barcode_zpl_cannot_print_is_rejected_at_enqueue(
+    client, worker_running, monkeypatch, barcode_type, data
+):
+    from labeljetty.config import get_config
+
+    monkeypatch.setattr(get_config(), "PRINTER_LANGUAGE", "zpl")
+    resp = client.post(
+        "/api/print/barcode", json={"data": data, "barcode_type": barcode_type}
+    )
+    assert resp.status_code == 422
+    assert "ZPL" in resp.json()["detail"]
+    assert client.get("/api/jobs").json() == []
+
+
+def test_barcode_native_tspl_type_is_accepted(client, worker_running):
+    resp = client.post("/api/print/barcode", json={"data": "ABC", "barcode_type": "93"})
+    assert resp.status_code == 200

@@ -21,7 +21,8 @@ def run():
     if config.PRINTER_USB:
         log.info(f"USB printer selector: {config.PRINTER_USB}")
     else:
-        log.info("PRINTER_USB unset — auto-detecting a connected TSPL printer")
+        log.info("PRINTER_USB unset — auto-detecting a connected label printer")
+    log.info(f"Printer language: {config.PRINTER_LANGUAGE.upper()} (PRINTER_LANGUAGE)")
     if config.auth_enabled():
         log.info(f"AUTH_MODE=protected — {len(config.AUTH_TOKENS)} token(s), {len(config.AUTH_USERS)} user(s)")
     else:

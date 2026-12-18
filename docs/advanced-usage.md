@@ -30,7 +30,7 @@ The image bundles everything else it needs (libusb, the DejaVu font).
 
 ### Find your printer
 
-> **You can skip pinning a device.** Left unset, `PRINTER_USB` auto-detects a connected TSPL
+> **You can skip pinning a device.** Left unset, `PRINTER_USB` auto-detects a connected label
 > printer (it matches known vendors and generic USB printer-class devices): if exactly one is
 > found it just works; if several are found it stops and lists them so you can pick one. You
 > still need the **vendor:product id** for the udev rule below, so note it down either way.
@@ -69,7 +69,7 @@ in `plugdev` - check with `groups`). Replace the ids with **your** printer's:
 
 ```sh
 sudo tee /etc/udev/rules.d/99-tspl-printer.rules >/dev/null <<'EOF'
-# TSPL label printer - allow plugdev group to access it over raw USB
+# USB label printer - allow plugdev group to access it over raw USB
 SUBSYSTEM=="usb", ATTRS{idVendor}=="2d37", ATTRS{idProduct}=="62de", MODE="0660", GROUP="plugdev"
 EOF
 
@@ -144,7 +144,7 @@ console commands:
 - **libusb** (usually already present on Linux; `pyusb` talks to it)
 - **DejaVu Sans** font for text/markdown rendering (present on most Linux desktops; on a bare
   server: `sudo apt-get install -y fonts-dejavu-core`)
-- A USB **TSPL** label printer
+- A USB **TSPL** or **ZPL** label printer (set `PRINTER_LANGUAGE`)
 
 ### From PyPI
 
@@ -289,7 +289,8 @@ All routes are under the `/api` prefix. In `protected` mode, send an API token a
 | `GET  /api/jobs` | `?limit=100` | List recent jobs + their status |
 | `GET  /api/jobs/{job_id}` | - | Status of a single job |
 | `GET  /api/worker/status` | - | Background worker health |
-| `GET  /api/printer/status` | - | `{reachable, status_supported, status}`; `503` only if the device can't be opened |
+| `GET  /api/printer/status` | - | `{reachable, status_supported, status, busy, cached_at, language}`; while a job prints the device is not queried (`busy: true`, `status` is the last reading); `503` only if the device can't be opened |
+| `POST /api/printer/check-language` | - | Ask the printer whether it speaks ZPL (`~HI`) and compare with `PRINTER_LANGUAGE`; changes nothing. `409` while a job prints, `503` if the device can't be opened |
 | `GET  /api/printer/info` | - | USB facts about the selected printer (`selector`, `vendor_id`/`product_id`, `serial`, `port_path`, `autodetected`, …); `503` if no printer resolves |
 | `GET  /api/version` | - | The running service version |
 
@@ -308,7 +309,7 @@ curl -s -X POST $BASE/print/text -H 'content-type: application/json' \
   -d '{"text":"hello label","copies":2}'
 curl -s -X POST $BASE/print/png -F file=@tests/fixtures/label_test.png
 curl -s "$BASE/jobs?limit=10"
-curl -s $BASE/printer/status     # {reachable, status_supported, status}
+curl -s $BASE/printer/status     # {reachable, status_supported, status, busy, ...}
 ```
 
 ## Text rendering & auto-fit

@@ -73,5 +73,5 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: motey/labeljetty
-          short-description: "Network-accessible printing for USB TSPL thermal label printers (web UI + REST API)."
+          short-description: "Network-accessible printing for USB thermal label printers, TSPL or ZPL (web UI + REST API)."
           readme-filepath: ./docs/README.docker.md

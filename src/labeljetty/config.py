@@ -8,7 +8,8 @@ from pydantic_settings import BaseSettings
 from typing import Literal, Optional
 
 if TYPE_CHECKING:
-    from labeljetty.printer.connection import TSPLPrinterConnectionUSB
+    from labeljetty.printer.connection import PrinterConnectionUSB
+    from labeljetty.printer.label_printer import LabelPrinter
 
 # `.env` is looked up relative to the current working directory (the repo root,
 # per the README) — the override env var takes precedence. It is intentionally
@@ -163,6 +164,17 @@ class Config(BaseSettings):
             "Label defaults", label="Label profiles", widget="label_profiles"
         ),
     )
+    MONOCHROME_MODE: Literal["auto", "dither", "threshold"] = Field(
+        default="auto",
+        json_schema_extra=_ui("Label defaults", label="Black-and-white conversion"),
+        description=(
+            "How PNG/PDF images become black and white. 'auto' (default) uses a "
+            "hard threshold for images that are already essentially black and "
+            "white (shipping labels, barcodes, documents), so bar edges stay sharp, "
+            "and dithers everything else (photos). 'dither' always dithers, "
+            "'threshold' never does. Applies to printing and preview alike."
+        ),
+    )
 
     # --- Settings UI (the admin config page itself) ------------------------- #
     # The page is OFF by default: in AUTH_MODE=open anyone reaching the box could
@@ -259,13 +271,13 @@ class Config(BaseSettings):
             dpi=self.DEFAULT_DPI,
         )
         return [default, *self.LABEL_PROFILES]
-    # USB Printer - leave UNSET to auto-detect a connected TSPL printer, or pin a
-    # specific device with ONE of the selector forms below.
+    # USB Printer - leave UNSET to auto-detect a connected label printer, or pin
+    # a specific device with ONE of the selector forms below.
     PRINTER_USB: Optional[str] = Field(
         default=None,
         json_schema_extra=_ui("Printer", label="USB printer", widget="printer_select"),
         description=(
-            "USB printer identifier. Leave unset to auto-detect a connected TSPL "
+            "USB printer identifier. Leave unset to auto-detect a connected label "
             "printer (matches known vendors and USB printer-class devices). "
             "To pin a device, use one of:\n"
             "  - Serial number:     'serial:ABC123456'\n"
@@ -283,27 +295,76 @@ class Config(BaseSettings):
         ],
     )
 
-    def get_printer_connection(self) -> "TSPLPrinterConnectionUSB":
+    # Printer language. The printer does not tell us which one it speaks (the
+    # 420B switches between TSPL and ZPL in firmware), so it is a setting. The
+    # worker re-reads it for every job, so a change applies without a restart.
+    PRINTER_LANGUAGE: Literal["tspl", "zpl"] = Field(
+        default="tspl",
+        json_schema_extra=_ui("Printer", label="Printer language"),
+        description=(
+            "Command language the printer speaks: 'tspl' (default) or 'zpl'. Must "
+            "match the printer's current mode; a printer in ZPL mode silently "
+            "ignores TSPL and vice versa. Use 'Check printer language' on the "
+            "home page to see what the printer answers to. LabelJetty never "
+            "switches the printer's mode itself."
+        ),
+    )
+    ZPL_GRAPHIC_ENCODING: Literal["rle", "hex", "z64"] = Field(
+        default="rle",
+        json_schema_extra=_ui("Printer", label="ZPL image encoding"),
+        description=(
+            "Only for PRINTER_LANGUAGE=zpl: how the label bitmap is encoded in "
+            "the ^GFA command. 'rle' (default, ZPL compressed hex) is small and "
+            "widely supported; 'hex' is plain hex, twice the bitmap size but the "
+            "most compatible, try it if labels print garbled; 'z64' (zlib + "
+            "base64) is smallest but needs newer firmware."
+        ),
+    )
+
+    def create_printer(
+        self,
+        connection: Optional["PrinterConnectionUSB"],
+        label_width_mm: Optional[int] = None,
+        label_height_mm: Optional[int] = None,
+        dpi: Optional[int] = None,
+        dry_run_mode: bool = False,
+    ) -> "LabelPrinter":
+        """A :class:`LabelPrinter` for the configured language and image
+        settings; geometry falls back to the ``DEFAULT_*`` values."""
+        from labeljetty.printer.label_printer import LabelPrinter
+
+        return LabelPrinter(
+            connection=connection,
+            label_width_mm=label_width_mm or self.DEFAULT_LABEL_WIDTH_MM,
+            label_height_mm=label_height_mm or self.DEFAULT_LABEL_HEIGHT_MM,
+            dpi=dpi or self.DEFAULT_DPI,
+            dry_run_mode=dry_run_mode,
+            language=self.PRINTER_LANGUAGE,
+            zpl_graphic_encoding=self.ZPL_GRAPHIC_ENCODING,
+            monochrome=self.MONOCHROME_MODE,
+        )
+
+    def get_printer_connection(self) -> "PrinterConnectionUSB":
         """Returns a printer connection using the configured identifier, or
-        auto-detects a connected TSPL printer when ``PRINTER_USB`` is unset."""
-        from labeljetty.printer.connection import TSPLPrinterConnectionUSB
+        auto-detects a connected label printer when ``PRINTER_USB`` is unset."""
+        from labeljetty.printer.connection import PrinterConnectionUSB
 
         usb_id = self.PRINTER_USB
 
         if not usb_id:
-            return TSPLPrinterConnectionUSB.autodetect()
+            return PrinterConnectionUSB.autodetect()
 
         if usb_id.startswith("serial:"):
             serial = usb_id.split(":", 1)[1]
-            return TSPLPrinterConnectionUSB.by_serial(serial)
+            return PrinterConnectionUSB.by_serial(serial)
 
         elif usb_id.startswith("path:"):
             path = usb_id.split(":", 1)[1]
-            return TSPLPrinterConnectionUSB.by_device_path(path)
+            return PrinterConnectionUSB.by_device_path(path)
 
         elif usb_id.startswith("port:"):
             port = usb_id.split(":", 1)[1]
-            return TSPLPrinterConnectionUSB.by_port(port)
+            return PrinterConnectionUSB.by_port(port)
 
         elif usb_id.startswith("bus:"):
             # Format: bus:1:addr:4
@@ -314,14 +375,14 @@ class Config(BaseSettings):
                 )
             bus = int(parts[1])
             addr = int(parts[3])
-            return TSPLPrinterConnectionUSB.by_bus_and_device_id(bus, addr)
+            return PrinterConnectionUSB.by_bus_and_device_id(bus, addr)
 
         elif usb_id.startswith("vid:"):
             # Format: vid:1234:pid:5678 or vid:1234
             parts = usb_id.split(":")
             vendor = parts[1]
             product = parts[3] if len(parts) >= 4 and parts[2] == "pid" else None
-            return TSPLPrinterConnectionUSB.by_vendor_and_product_id(vendor, product)
+            return PrinterConnectionUSB.by_vendor_and_product_id(vendor, product)
 
         else:
             raise ValueError(

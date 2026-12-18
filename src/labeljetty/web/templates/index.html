@@ -198,6 +198,16 @@
   <div id="status" hx-get="/ui/status" hx-trigger="load, every 8s" hx-swap="innerHTML">
     <div class="hint">Loading status…</div>
   </div>
+  {# Outside the polled #status block, so the result stays visible. #}
+  <div class="btns">
+    <button type="button" hx-post="/ui/printer/check-language"
+            hx-target="#language-check" hx-swap="innerHTML"
+            hx-disabled-elt="this"
+            title="Sends the ZPL identify query ~HI and compares the answer with the configured printer language. Changes nothing.">
+      Check printer language
+    </button>
+  </div>
+  <div id="language-check"></div>
 </section>
 
 <section class="panel">

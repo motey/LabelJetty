@@ -9,6 +9,7 @@ Compose `environment:` block, pass `-e KEY=value`, or mount a file with `--env-f
 
 - [What you must / should set](#what-you-must--should-set)
 - [`PRINTER_USB` selector forms](#printer_usb-selector-forms)
+- [Printer language (TSPL or ZPL)](#printer-language-tspl-or-zpl)
 - [Full reference](#full-reference)
 - [Settings via the web UI](#settings-via-the-web-ui)
 - [Status reading is optional](#status-reading-is-optional)
@@ -20,7 +21,8 @@ should set it (and review auth) for a stable, secure deployment.
 
 | Priority | Variables | Why |
 | --- | --- | --- |
-| **Should set (recommended)** | `PRINTER_USB` | Left unset, LabelJetty auto-detects a connected TSPL printer; pin it so the right device is always used (and to get a clear error rather than a scan). See [Find your printer](advanced-usage.md#find-your-printer). |
+| **Should set (recommended)** | `PRINTER_USB` | Left unset, LabelJetty auto-detects a connected label printer; pin it so the right device is always used (and to get a clear error rather than a scan). See [Find your printer](advanced-usage.md#find-your-printer). |
+| **Must match the printer** | `PRINTER_LANGUAGE` | `tspl` (default) or `zpl`. A printer in the other mode ignores every job without an error. See [Printer language](#printer-language-tspl-or-zpl). |
 | **Should set (when exposed beyond a trusted LAN)** | `AUTH_MODE=protected` + `AUTH_TOKENS` and/or `AUTH_USERS`, plus a stable `SESSION_SECRET` | The default is **no authentication**. See [Authentication](advanced-usage.md#authentication). |
 | **Should set (for your label stock)** | `DEFAULT_LABEL_WIDTH_MM`, `DEFAULT_LABEL_HEIGHT_MM`, `DEFAULT_DPI` | So jobs that don't specify a size match your actual labels. Add `LABEL_PROFILES` for one-click sizes in the UI. |
 | **Should set (outside Docker)** | absolute `SQLITE_PATH` and `IMAGE_STORAGE_DIRECTORY` | They resolve relative to the working directory; absolute paths avoid surprises. The Docker image already points both at `/data`. |
@@ -29,7 +31,7 @@ should set it (and review auth) for a stable, secure deployment.
 ## `PRINTER_USB` selector forms
 
 `PRINTER_USB` selects which USB device is the printer. **Leave it unset to auto-detect**
-a connected TSPL printer (matches known vendors and USB printer-class devices) - LabelJetty
+a connected label printer (matches known vendors and USB printer-class devices) - LabelJetty
 uses it when exactly one is found, and lists candidates if several are. To pin a specific
 device, the most robust form is **vendor:product id** (read off `lsusb`, see
 [Find your printer](advanced-usage.md#find-your-printer)), because - unlike a bus/address - it
@@ -51,11 +53,43 @@ PRINTER_USB=vid:2d37:pid:62de
 > **USB auto-discovery** detects common printers without setting `PRINTER_USB` by hand -
 > just leave it unset. Run `labeljetty-testbench list-printers` to see what it finds.
 
+## Printer language (TSPL or ZPL)
+
+Cheap thermal printers usually speak **TSPL**; many (including the reference 420B) can also
+be switched into **ZPL** mode in firmware. In the wrong mode the printer **silently ignores**
+every job: no label, no error. The USB ids are the same in both modes, so LabelJetty cannot
+tell from the device and you choose with `PRINTER_LANGUAGE`:
+
+```sh
+PRINTER_LANGUAGE=zpl    # or tspl (default)
+```
+
+- **Not sure which mode the printer is in?** Press **Check printer language** under the
+  status card on the home page (or `POST /api/printer/check-language`, or
+  `labeljetty-testbench identify`). It sends the ZPL identify query `~HI`: an answer means
+  ZPL mode, no answer usually means TSPL. It only reports; LabelJetty never switches the
+  setting or the printer's mode itself.
+- **Changing it** in the settings page applies to the next job, no restart needed.
+- **What differs:** both languages print every label as one bitmap rendered by LabelJetty,
+  so labels look the same. TSPL prints barcodes with the printer's native `BARCODE`
+  command; ZPL prints them from the same image as the preview. Status queries use the
+  language's own command (`<ESC>!?` for TSPL, `~HS` for ZPL); one language's query is never
+  sent to the other.
+- **`ZPL_GRAPHIC_ENCODING`** sets how the bitmap is packed into the ZPL `^GFA` command:
+  `rle` (default) is ZPL's compressed hex, typically a few percent of the raw bitmap; `hex`
+  is plain hex (twice the bitmap size, the most compatible: try it if ZPL labels print
+  garbled); `z64` is zlib + base64 and needs newer firmware. The small size matters on
+  clones with little memory: the 420B reports 128 KB free, and a 100 × 149 mm label is
+  ~119 KB as a bitmap, ~238 KB as plain hex.
+
 ## Full reference
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PRINTER_USB` | *(unset → auto-detect)* | Which USB printer to use; unset auto-detects (see [forms above](#printer_usb-selector-forms)) |
+| `PRINTER_LANGUAGE` | `tspl` | Printer command language, `tspl` or `zpl`; must match the printer's mode (see [Printer language](#printer-language-tspl-or-zpl)) |
+| `ZPL_GRAPHIC_ENCODING` | `rle` | ZPL only: `^GFA` bitmap encoding, `rle`, `hex` or `z64` |
+| `MONOCHROME_MODE` | `auto` | How PNG/PDF images become black and white: `auto` thresholds images that are already black and white (shipping labels, barcodes) and dithers photos; `dither` / `threshold` force one method. Preview and print use the same setting. |
 | `SERVER_LISTENING_HOST` | `localhost` | API bind host (use `0.0.0.0` to expose on the LAN) |
 | `SERVER_LISTENING_PORT` | `8888` | API port |
 | `AUTH_MODE` | `open` | `open` (no auth) or `protected` - see [Authentication](advanced-usage.md#authentication) |
@@ -96,15 +130,15 @@ PRINTER_USB=vid:2d37:pid:62de
 
 Setting `SETTINGS_UI_ENABLED=true` exposes a **Settings** page at `/ui/settings` (linked
 from the header) that edits the operational settings — label defaults and profiles, the
-printer selector, the Homebox connection, job retention, and log level — **without editing
+printer selector and language, the Homebox connection, job retention, and log level — **without editing
 env vars or restarting**. This is what makes the prepared Raspberry Pi image practical: ship
 sane env defaults, then adjust from the browser.
 
 - **Precedence:** an edit saved in the UI is stored in the database and **overrides the
   environment variable** for that setting (UI&nbsp;>&nbsp;env/`.env`&nbsp;>&nbsp;default). The
   page form is generated automatically from the settings model, so it stays in sync.
-- **What's editable:** an operational allowlist — label defaults/profiles, printer selector,
-  Homebox connection, job retention, log level, plus **authentication mode and login users**
+- **What's editable:** an operational allowlist — label defaults/profiles and black-and-white
+  conversion, printer selector, printer language and ZPL image encoding, Homebox connection, job retention, log level, plus **authentication mode and login users**
   (`AUTH_MODE` / `AUTH_USERS`), so you can secure the interface without editing env/compose.
   Passwords are entered in the form, **hashed server-side**, and only the hash is stored; leave
   a user's password blank to keep it. Raw secrets (`HOMEBOX_API_KEY`, `SESSION_SECRET`,
@@ -126,10 +160,17 @@ sane env defaults, then adjust from the browser.
 
 ## Status reading is optional
 
-Many cheap TSPL printers (Xprinter / Poskey-class clones, including the reference Vretti
-420B) have an effectively **write-only USB interface**: they print fine but never answer
-status queries. On such a printer `testbench status` prints *"status: not available"* and
-the API's `/printer/status` returns `status_supported: false`. **This does not affect
-printing** - the service treats an unreadable status as "ready" and prints anyway. You only
-get live status (ready / paper out / head open / ...) on printers that implement it. Use
-`testbench probe` to check whether yours does.
+Many cheap printers (Xprinter / Poskey-class clones, including the reference Vretti 420B in
+**TSPL** mode) have an effectively **write-only USB interface** for TSPL: they print fine
+but never answer status queries. On such a printer `testbench status` prints *"status: not
+available"* and the API's `/printer/status` returns `status_supported: false`. **This does
+not affect printing** - the service treats an unreadable status as "ready" and prints
+anyway. You only get live status (ready / paper out / head open / ...) on printers that
+implement it. Use `testbench probe` to check whether yours does. In **ZPL** mode the 420B
+does answer the `~HS` host-status query, so status works there.
+
+While a job is printing, the status card and `/api/printer/status` do not query the
+printer (that would collide with the job on the USB device). They show the last status the
+print worker recorded instead, marked as *printing* (`busy: true`, `cached_at` in the API).
+Two status reads at the same time (two open browser tabs, the API) simply wait for each
+other.

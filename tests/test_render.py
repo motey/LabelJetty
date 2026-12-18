@@ -57,10 +57,44 @@ def test_png_bytes_are_valid_png(job_type, params):
     assert _open(data).size == (EXPECTED_W, EXPECTED_H)
 
 
-def test_unsupported_barcode_falls_back_to_code128():
-    # An unknown TSPL barcode type must not raise — it falls back to Code 128.
-    img = render_label_image("barcode", {"data": "X1", "barcode_type": "NOPE"}, **GEOM)
-    assert img.size == (EXPECTED_W, EXPECTED_H)
+@pytest.mark.parametrize("barcode_type", ["NOPE", "93", "UPCE"])
+def test_zpl_barcode_type_without_image_mapping_raises(barcode_type):
+    # ZPL prints the image itself: no silent fallback to Code 128, that would
+    # print a different symbology than requested.
+    with pytest.raises(ValueError, match="cannot be rendered as an image"):
+        render_label_image("barcode", {"data": "123456", "barcode_type": barcode_type},
+                           language="zpl", **GEOM)
+
+
+@pytest.mark.parametrize("barcode_type", ["93", "UPCE"])
+def test_tspl_preview_of_native_only_type_approximates_with_code128(barcode_type):
+    # TSPL draws these natively; the preview is an approximation, as before.
+    img = render_label_image("barcode", {"data": "123456", "barcode_type": barcode_type}, **GEOM)
+    expected = render_label_image("barcode", {"data": "123456", "barcode_type": "128"}, **GEOM)
+    assert img.tobytes() == expected.tobytes()
+
+
+def test_zpl_barcode_with_invalid_data_raises():
+    with pytest.raises(ValueError, match="Invalid data"):
+        render_label_image("barcode", {"data": "12ab", "barcode_type": "EAN13"},
+                           language="zpl", **GEOM)
+
+
+def test_tspl_preview_with_invalid_data_still_renders():
+    img = render_label_image("barcode", {"data": "12ab", "barcode_type": "EAN13"}, **GEOM)
+    assert img.mode == "1"
+
+
+def test_code128m_with_manual_code_sets_is_tspl_only():
+    with pytest.raises(ValueError, match="TSPL only"):
+        render_label_image("barcode", {"data": "!104ABC", "barcode_type": "128M"},
+                           language="zpl", **GEOM)
+    # Without '!' it is plain automatic Code 128.
+    img = render_label_image("barcode", {"data": "ABC", "barcode_type": "128M"},
+                             language="zpl", **GEOM)
+    expected = render_label_image("barcode", {"data": "ABC", "barcode_type": "128"},
+                                  language="zpl", **GEOM)
+    assert img.tobytes() == expected.tobytes()
 
 
 def test_unknown_job_type_raises():

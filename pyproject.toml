@@ -3,7 +3,7 @@ name = "labeljetty"
 # Version is derived from the latest git tag by hatch-vcs (see [tool.hatch.version]).
 # Tags are plain "0.0.1" (an optional leading "v" is accepted too).
 dynamic = ["version"]
-description = "Network-accessible printing for USB TSPL thermal label printers (library + REST API + web UI)."
+description = "Network-accessible printing for USB thermal label printers, TSPL or ZPL (library + REST API + web UI)."
 # PyPI shows a slimmer README than the GitHub one; it links back to the repo.
 readme = "docs/README.pypi.md"
 requires-python = ">=3.11"

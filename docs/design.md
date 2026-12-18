@@ -19,12 +19,12 @@ There are two intertwined goals:
 1. **Primary - Homebox label printing.** Make it trivial to print labels (QR code + item
    name / asset ID) for items in a self-hosted
    [Homebox](https://github.com/sysadminsmedia/homebox) inventory. This is the concrete itch why i build this.
-2. **Side quest - a generic USB TSPL printer interface.** The Homebox use case sits on top of a
-   general-purpose library + service that can drive *any* TSPL printer over USB and print PDFs,
-   images, text, barcodes and QR codes. Useful on its own, independent of Homebox.
+2. **Side quest - a generic USB label printer interface.** The Homebox use case sits on top of
+   a general-purpose library + service that can drive TSPL and ZPL printers over USB and print
+   PDFs, images, text, barcodes and QR codes. Useful on its own, independent of Homebox.
 
-The development/reference hardware is a **Vretti 420B** (a Poskey-class USB TSPL printer,
-~203 dpi, USB id `2d37:62de`).
+The development/reference hardware is a **Vretti 420B** (a Poskey-class USB printer, ~203 dpi,
+USB id `2d37:62de`) that speaks TSPL or, after a firmware mode switch, ZPL.
 
 ## Architecture
 
@@ -38,9 +38,10 @@ driver.
 ├────────────────────────────────────────────────────┤
 │  Print service: job queue (sqlite) + worker process  │  ← service layer
 ├────────────────────────────────────────────────────┤
-│  TSPLPrinter library (render → TSPL commands)         │  ← library layer
+│  LabelPrinter library (render → 1-bit image)          │  ← library layer
+│    └ encoder: TSPL or ZPL (image → job bytes, status) │
 ├────────────────────────────────────────────────────┤
-│  TSPLPrinterConnectionUSB (pyusb send/receive)        │  ← connection layer
+│  PrinterConnectionUSB (pyusb send/receive)            │  ← connection layer
 └────────────────────────────────────────────────────┘
                          │ USB
                    ┌───────────┐
@@ -52,7 +53,7 @@ This maps onto the package layout under [`src/labeljetty/`](../src/labeljetty):
 
 | Subpackage | Layer | Responsibility |
 | --- | --- | --- |
-| [`printer/`](../src/labeljetty/printer) | connection + library | USB I/O, rendering, TSPL command generation. Zero internal deps - extractable as a standalone library. |
+| [`printer/`](../src/labeljetty/printer) | connection + library | USB I/O, rendering, TSPL and ZPL encoding. Zero internal deps - extractable as a standalone library. |
 | [`core/`](../src/labeljetty/core) | persistence | SQLModel job/worker models, the SQLite engine, logging, custom SQL types. |
 | [`service/`](../src/labeljetty/service) | service | the background worker that owns the printer and processes jobs. |
 | [`integrations/`](../src/labeljetty/integrations) | integration | the Homebox client. |
@@ -65,15 +66,37 @@ This maps onto the package layout under [`src/labeljetty/`](../src/labeljetty):
 
 Raw USB endpoint I/O via `pyusb`/libusb: device discovery (the `PRINTER_USB` selector strategies
 - `vid:pid`, `serial`, `port`, `path`, `bus:addr`), lazy connect + endpoint setup, and fast-fail
-on `EACCES` with a hint pointing at the udev rule. No web or server concerns.
+on `EACCES` with a hint pointing at the udev rule. No web or server concerns, and no knowledge
+of the printer language.
+
+Writes go out in 16 KiB blocks with a timeout each, and the byte count is checked. A job is
+never re-sent once any of it reached the printer (that would print twice or garble the label);
+the write raises `PrinterWriteError` instead. `query_until` drains stale input, sends a query
+and collects a reply that may span several USB packets.
 
 ### Library layer - `printer/`
 
-The only thing that knows TSPL. It converts PDFs / PNGs / text / markdown / barcodes / QR codes
-into TSPL command streams and (where the printer supports it) parses status. Usable as a
-standalone Python library: `from labeljetty.printer import TSPLPrinter`. A `dry_run` mode prints
-the generated TSPL to stdout instead of sending it to the device, for development without
-hardware.
+`LabelPrinter` (`label_printer.py`) renders PDFs / PNGs / text / markdown / barcodes / QR
+codes into a 1-bit, label-sized image. The printer language lives only in the **encoders**
+(`encoders.py`, `tspl.py`, `zpl.py`): each turns that image into the bytes of one complete job
+and owns its language's status query and reply parser, so a status command is never sent in
+the wrong language. The language comes from `PRINTER_LANGUAGE` and is fixed per printer
+instance.
+
+| | TSPL | ZPL |
+| --- | --- | --- |
+| Image job | `SIZE` / `CLS` / `BITMAP` / `PRINT n` | `^XA ^PW ^LL ^FO0,0 ^GFA… ^FS ^PQn ^XZ` |
+| Bitmap bits | as PIL stores them (1 = white) | inverted (1 = black) |
+| Barcodes | native `BARCODE` command | the preview image, via `^GFA` |
+| Status | `<ESC>!?` → one byte | `~HS` → three framed strings |
+
+Each job goes out as one raw write. ZPL II caps one `^GF` field at 99999 bytes, so labels
+taller than about 125 mm (at 4" width) are split into horizontal bands, one `^FO0,y^GFA` field
+each, stacked without gaps in the same format. Status is a language-neutral `PrinterStatus` (same flags for
+both; `raw_status_byte` only for TSPL). Usable as a standalone Python library:
+`from labeljetty.printer import LabelPrinter` (`TSPLPrinter` remains as an alias). A `dry_run`
+mode prints the generated job to stdout instead of sending it to the device, for development
+without hardware.
 
 `JobType` lives here too, so the printer package has **zero internal dependencies** and could be
 lifted out into its own library.
@@ -86,6 +109,21 @@ the printer and processes jobs one at a time, so concurrent web/API requests nev
 one physical device. The worker persists each job's lifecycle: queued → started → finished, plus
 final printer status and any error. Old jobs and their files are cleaned up after
 `DELETE_OLD_JOBS_AFTER_DAYS`.
+
+The worker and the web process (status polling, the language check) are separate processes
+that both open the USB device. A file lock next to the database (`core/device_lock.py`)
+serialises them. The worker holds it for a whole job, together with a second lock, the job
+marker, that only the worker takes. The status poll checks the marker first: while a job is
+printing it shows the status the worker cached after its last job (`PrinterStatusCache`)
+instead of touching the device. Otherwise it waits up to 3 s for the device lock, so two
+browser tabs polling at once wait for each other instead of one of them claiming "printing".
+The USB descriptors shown on the status card are read under the same lock. The worker reloads the configuration
+for every job, so `PRINTER_LANGUAGE` and the label defaults apply without a restart.
+
+Device actions with side effects (resetting the printer, switching its language) are not
+implemented. The read-only language check is a plain function of a connection
+(`printer/actions.py`), so such actions can later run as control jobs in the worker rather
+than from a web handler.
 
 ### Interface layer - `web/`
 
@@ -112,14 +150,25 @@ so a job object stays usable across the request/worker boundary.
 ## Rendering
 
 Everything ends up as a 1-bit bitmap printed through a shared `_render_and_print_image` path:
-dither → pad width to a multiple of 8 → emit `SIZE` / `CLS` / `BITMAP` / `PRINT`.
+convert to 1 bit → pad width to a multiple of 8 → encode one job for the printer language.
+Images that are essentially black and white (shipping labels, barcodes, documents) are
+thresholded so edges stay sharp; photos are Floyd–Steinberg dithered (`MONOCHROME_MODE`).
+That decision is made on the source image, before it is scaled to the label, because
+resampling turns even a pure black-and-white image gray at every edge. The web preview runs
+the same code, so it shows what will print.
 
 - **PDF** is rendered with [`pypdfium2`](https://github.com/pypdfium2-team/pypdfium2) - no system
   dependencies.
 - **QR codes** are rendered to a bitmap with [`segno`](https://github.com/heuer/segno), scaled to
   fill the label and centered (optionally with an auto-sized caption below, above or beside
   it, with configurable margin and quiet zone) - also zero system deps.
-- **Barcodes** use `python-barcode` (Code128, EAN, UPC, Code39, ...).
+- **Barcodes**: `python-barcode` supplies the module pattern (Code128, EAN, UPC, Code39,
+  ITF); LabelJetty draws it with a whole number of dots per module and a quiet zone, since a
+  non-integer scale makes equal bars unequal. In ZPL, types without a mapping (Code 93,
+  UPC-E) and invalid data are rejected when the job is queued (`422`), instead of silently
+  becoming Code 128; so is `128M` with TSPL's manual code-set syntax (`!104…`). TSPL prints
+  barcodes natively, so there the preview stays an approximation and falls back to Code 128
+  for these types.
 - **Text & markdown** auto-fit to the label by default (see
   [auto-fit](advanced-usage.md#text-rendering--auto-fit)); markdown keeps `#`/`##` headings
   proportionally larger.
@@ -167,8 +216,8 @@ rather than a second renderer to keep in sync.
 ## Design principles & trade-offs
 
 - **No CUPS, no vendor driver.** A single thermal printer doesn't need a spooler, PPDs, and a
-  print queue. Talking TSPL directly over USB is simpler to reason about and behaves identically
-  on every host.
+  print queue. Talking TSPL or ZPL directly over USB is simpler to reason about and behaves
+  identically on every host.
 - **Lowest dependency cost possible.** Pure-wheel libraries everywhere (`pypdfium2`, `segno`,
   `pillow`, `python-barcode`); the only system libs are libusb and a TrueType font. Runs happily
   on a Pi.
@@ -185,8 +234,11 @@ rather than a second renderer to keep in sync.
 ## Non-goals
 
 - Replacing CUPS or being a full print spooler.
-- Supporting non-TSPL printer languages (ZPL/EPL) - could be a future abstraction, not a current
-  target.
+- Printer languages beyond TSPL and ZPL (EPL, ESC/POS, ...). The encoder interface would allow
+  one, but there is no current target.
+- Switching the printer's language or resetting it from LabelJetty. Which commands do that
+  reliably on clone firmware is unverified; `PRINTER_LANGUAGE` only selects what LabelJetty
+  sends.
 - Cloud / multi-tenant hosting; this is a single-LAN, single-printer appliance.
 
 Stretch ideas that might relax some of these (raw port-9100 socket, a label template library,

@@ -8,7 +8,7 @@ from labeljetty.config import Config, get_config
 import uuid
 from pathlib import Path
 from pydantic import field_serializer, field_validator
-from labeljetty.printer import JobType, TSPLPrinterStatusMessage
+from labeljetty.printer import JobType, PrinterStatus
 
 config = get_config()
 # Database URL - configure as needed
@@ -39,7 +39,9 @@ class PrintJob(SQLModel, table=True):
     copies: int = 1
 
     error: Optional[str] = None
-    printer_status_on_finished: Optional[TSPLPrinterStatusMessage] = Field(
+    # Stored as JSON. Rows written before ZPL support carry only the TSPL-era
+    # fields; PrinterStatus keeps those and makes every newer field optional.
+    printer_status_on_finished: Optional[PrinterStatus] = Field(
         default=None,
         sa_column=Column(SqlJsonText),
     )
@@ -64,19 +66,30 @@ class PrintJob(SQLModel, table=True):
 
     @field_serializer("printer_status_on_finished")
     def serialize_printer_status(
-        self, value: Optional[TSPLPrinterStatusMessage]
+        self, value: Optional[PrinterStatus]
     ) -> Optional[Dict[str, Any]]:
-        """Convert TSPLPrinterStatusMessage to dict for database storage"""
-        return value.model_dump() if value is not None else None
+        """Convert PrinterStatus to dict for storage and API responses.
+
+        Rows loaded from SQLite bypass the validator and hold a plain dict
+        (possibly from before ZPL support); normalize it through the model so
+        the API always returns the same shape instead of failing."""
+        if value is None:
+            return None
+        if isinstance(value, dict):
+            try:
+                return PrinterStatus(**value).model_dump()
+            except Exception:
+                return dict(value)  # unknown shape: pass through, never 500
+        return value.model_dump()
 
     @field_validator("printer_status_on_finished", mode="before")
     @classmethod
     def validate_printer_status(cls, value: Dict[str, Any] | None):
-        """Convert dict to TSPLPrinterStatusMessage when loading from database"""
-        if value is None or isinstance(value, TSPLPrinterStatusMessage):
+        """Convert dict to PrinterStatus when loading from database"""
+        if value is None or isinstance(value, PrinterStatus):
             return value
         if isinstance(value, dict):
-            return TSPLPrinterStatusMessage(**value)
+            return PrinterStatus(**value)
         return value
 
 
@@ -100,6 +113,43 @@ class WorkerStatus(SQLModel, table=True):
         default=None, description="If set the worker is dead"
     )
     process_id: Optional[int] = Field(default=None)
+
+
+class PrinterStatusCache(SQLModel, table=True):
+    """The last printer status read by anyone (single row, id=1).
+
+    Written by the worker after every job and by live status probes; read by
+    the web status probe while the worker holds the device, so the UI can show
+    something without opening the busy USB device. A table of its own because
+    the schema is only ever created with ``create_all`` (no migrations): new
+    tables appear in existing databases, new columns would not."""
+
+    id: Optional[int] = Field(default=1, primary_key=True)
+    status: Optional[Dict[str, Any]] = Field(default=None, sa_column=Column(SqlJsonText))
+    language: Optional[str] = None
+    updated_at: datetime = Field(default_factory=datetime.now)
+
+
+def save_printer_status(status: Optional[PrinterStatus], language: str) -> None:
+    """Remember ``status`` (``None`` = printer did not answer) as the latest."""
+    with get_session() as session:
+        session.merge(
+            PrinterStatusCache(
+                id=1,
+                status=status.model_dump() if status is not None else None,
+                language=language,
+                updated_at=datetime.now(),
+            )
+        )
+
+
+def load_printer_status() -> Optional[PrinterStatusCache]:
+    """The latest cached status row, or ``None`` if nothing was cached yet."""
+    with get_session() as session:
+        row = session.get(PrinterStatusCache, 1)
+        if row is not None:
+            session.expunge(row)
+        return row
 
 
 # Database initialization

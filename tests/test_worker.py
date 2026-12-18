@@ -187,3 +187,90 @@ def test_print_job_marks_done(patch_printer_connection):
     assert loaded.error is None
     # The fake connection received a real TSPL job.
     assert any("BITMAP" in str(c) for c in patch_printer_connection.sent)
+
+
+# --------------------------------------------------------------------------- #
+#  Printer language: picked up per job, without a restart
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def language_override():
+    """Store PRINTER_LANGUAGE in the settings overlay (as the settings UI does)
+    and restore the process-wide config afterwards."""
+    import json
+
+    from labeljetty.config import reload_config
+    from labeljetty.core.db import clear_setting_overrides, set_setting_overrides
+
+    def _set(language: str):
+        set_setting_overrides({"PRINTER_LANGUAGE": json.dumps(language)})
+
+    yield _set
+    clear_setting_overrides()
+    reload_config()
+
+
+def _stored_job(**kwargs) -> PrintJob:
+    job = PrintJob(**kwargs)
+    with get_session() as s:
+        s.add(job)
+        s.commit()
+        s.refresh(job)
+        s.expunge(job)
+    return job
+
+
+def test_worker_switches_language_on_the_next_job(patch_printer_connection, language_override):
+    from tests.conftest import ZPL_HS_REPLY
+
+    con = patch_printer_connection
+    con.responses[b"~HS"] = ZPL_HS_REPLY
+
+    PrintService().print_job(_stored_job(job_type="text", params={"text": "one"}))
+    assert any(w.startswith(b"SIZE ") for w in con.wire)
+    assert b"~HS" not in con.wire
+
+    # Changed in the settings UI (another process): the next job uses ZPL.
+    language_override("zpl")
+    con.wire.clear()
+    job = _stored_job(job_type="text", params={"text": "two"}, copies=2)
+    PrintService().print_job(job)
+
+    jobs = [w for w in con.wire if w.startswith(b"^XA")]
+    assert len(jobs) == 1 and b"^GFA," in jobs[0] and b"^PQ2^XZ" in jobs[0]
+    assert b"\x1b!?" not in con.wire  # never the TSPL status query
+    with get_session() as s:
+        loaded = s.get(PrintJob, job.id)
+    assert loaded.error is None
+    assert loaded.printer_status_on_finished["language"] == "zpl"
+
+
+def test_worker_reads_final_status_once(patch_printer_connection):
+    con = patch_printer_connection
+    PrintService().print_job(_stored_job(job_type="text", params={"text": "x"}))
+    # before the job (wait_until_ready), after it, and the stored final reading
+    assert con.wire.count(b"\x1b!?") == 3
+
+
+def test_worker_stores_error_from_the_same_reading(patch_printer_connection):
+    con = patch_printer_connection
+    con.status_byte = 0x04  # paper out
+    job = _stored_job(job_type="text", params={"text": "x"})
+    import labeljetty.printer.label_printer as lp
+
+    original = lp.LabelPrinter.wait_until_ready
+    lp.LabelPrinter.wait_until_ready = lambda self, timeout=30, poll_interval=0.5: False
+    try:
+        PrintService().print_job(job)
+    finally:
+        lp.LabelPrinter.wait_until_ready = original
+    with get_session() as s:
+        loaded = s.get(PrintJob, job.id)
+    assert loaded.printer_status_on_finished["paper_empty"] is True
+    assert loaded.error == "Paper/label out"
+
+
+def test_markdown_job_honours_copies():
+    printer = MagicMock()
+    job = PrintJob(job_type="markdown", params={"text": "# hi"}, copies=4)
+    PrintService._dispatch(printer, job)
+    assert printer.print_markdown.call_args.kwargs["copies"] == 4

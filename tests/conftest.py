@@ -20,6 +20,7 @@ Nothing here talks to USB or the network: rendering runs headless
 import os
 import shutil
 import tempfile
+from typing import Optional
 
 # --------------------------------------------------------------------------- #
 #  Import-time isolation — MUST run before importing labeljetty.*
@@ -57,7 +58,8 @@ import pytest  # noqa: E402
 # Safe to import now: the config reads the test environment set above.
 from labeljetty.core import db  # noqa: E402
 from labeljetty.core.db import PrintJob, WorkerStatus  # noqa: E402
-from labeljetty.printer.tspl import TSPLPrinterStatusMessage  # noqa: E402
+from labeljetty.printer.connection import PrinterConnectionUSB  # noqa: E402
+from labeljetty.printer.status import PrinterStatus  # noqa: E402
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -109,17 +111,42 @@ def worker_running():
     yield
 
 
-class FakeConnection:
-    """Stand-in for :class:`TSPLPrinterConnectionUSB` — records writes, never USB.
+# Real replies captured from the reference printer (Xprinter-clone "420B",
+# firmware 1.037, in ZPL mode), idle with paper loaded. Note string 2: the
+# "labels remaining" field reads 00273504 while nothing prints (apparently a
+# counter on this clone), so it must not be taken as "printing".
+ZPL_HI_REPLY = b"\x02420B,V1.037,8.0,2631KB\x03\r\n"
+ZPL_HS_LINE1 = b"\x02150,0,0,1195,000,0,0,0,000,0,0,0\x03\r\n"
+ZPL_HS_LINE2 = b"\x02000,0,0,0,0,2,0,0,00273504,1,000\x03\r\n"
+ZPL_HS_LINE3 = b"\x028888,0\x03\r\n"
+ZPL_HS_REPLY = ZPL_HS_LINE1 + ZPL_HS_LINE2 + ZPL_HS_LINE3
 
-    ``query`` returns a configurable status byte so the real ``TSPLPrinter``
-    status path can be exercised end-to-end without hardware.
+
+class FakeConnection:
+    """Stand-in for :class:`PrinterConnectionUSB` — records writes, never USB.
+
+    Replies depend on the command actually written: ``responses`` maps the
+    wire bytes of a command to its reply, either ``bytes`` (one USB packet) or
+    a list of packets (a reply split over several reads). The TSPL status
+    query ``<ESC>!?`` answers ``status_byte`` unless ``responses`` overrides it;
+    other commands get no reply. ``stale`` is input already waiting before the
+    first command (a late reply to an earlier query).
+
+    ``sent`` keeps what callers passed to ``send`` (str or bytes); ``wire``
+    keeps the bytes that would go over USB, i.e. after ``_to_wire``, which is
+    what protocol tests should assert on. ``drain`` and ``query_until`` are the
+    real implementations, running on this fake's ``send``/``receive``.
     """
 
-    def __init__(self, status_byte: int = 0):
+    def __init__(self, status_byte: Optional[int] = 0, responses=None, stale=b""):
         self.status_byte = status_byte
+        self.responses: dict = dict(responses or {})
         self.sent: list = []
+        self.wire: list[bytes] = []
         self.connected = False
+        self.ep_out = self.ep_in = object()  # "connected enough" for drain()
+        self.inbox: list[bytes] = [stale] if stale else []
+        self.reads = 0
 
     # lifecycle
     def connect(self, max_retries: int = 5) -> bool:
@@ -130,14 +157,45 @@ class FakeConnection:
         self.connected = False
 
     # io
-    def send(self, data, raw: bool = False) -> None:
+    def _reply_for(self, wire: bytes):
+        if wire in self.responses:
+            return self.responses[wire]
+        if wire == b"\x1b!?" and self.status_byte is not None:
+            return bytes([self.status_byte])
+        return None
+
+    def send(self, data, raw: bool = False) -> int:
+        from labeljetty.printer.connection import PrinterConnectionUSB
+
         self.sent.append(data)
+        wire = PrinterConnectionUSB._to_wire(data, raw)
+        self.wire.append(wire)
+        reply = self._reply_for(wire)
+        if reply:
+            self.inbox.extend(reply if isinstance(reply, list) else [reply])
+        return len(wire)
 
     def send_many(self, data, raw: bool = False) -> None:
-        self.sent.extend(data)
+        for item in data:
+            self.send(item, raw=raw)
+
+    def receive(self, timeout: int = 1000, max_length: int = 1024):
+        self.reads += 1
+        if not self.inbox:
+            return None
+        packet = self.inbox.pop(0)
+        if len(packet) > max_length:
+            self.inbox.insert(0, packet[max_length:])
+            packet = packet[:max_length]
+        return packet
 
     def query(self, cmd, timeout: int = 1000, max_length: int = 1024, raw: bool = False):
-        return bytes([self.status_byte])
+        self.send(cmd, raw=raw)
+        return self.receive(timeout=timeout, max_length=max_length)
+
+    def wire_bytes(self) -> bytes:
+        """Everything written, concatenated."""
+        return b"".join(self.wire)
 
     # discovery / info
     def info(self) -> dict:
@@ -222,5 +280,10 @@ def make_job():
 
 @pytest.fixture
 def status_message():
-    """Factory: TSPLPrinterStatusMessage from a raw status byte."""
-    return TSPLPrinterStatusMessage.from_raw_response
+    """Factory: PrinterStatus from a raw TSPL status byte."""
+    return PrinterStatus.from_tspl_byte
+
+
+# The real query helpers, run against the fake's send/receive.
+FakeConnection.drain = PrinterConnectionUSB.drain
+FakeConnection.query_until = PrinterConnectionUSB.query_until

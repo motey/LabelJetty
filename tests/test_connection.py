@@ -214,7 +214,7 @@ def test_autodetect_single(monkeypatch):
 
 def test_autodetect_none_raises(monkeypatch):
     _patch_find(monkeypatch, [])
-    with pytest.raises(ValueError, match="No TSPL printer auto-detected"):
+    with pytest.raises(ValueError, match="No label printer auto-detected"):
         Conn.autodetect()
 
 
@@ -250,8 +250,126 @@ def test_info_never_raises_on_bad_descriptors(monkeypatch):
 def test_autodetect_multiple_raises_with_selectors(monkeypatch):
     devs = [FakeDiscDev(0x2d37, 0x62de), FakeDiscDev(0x1234, 0x5678, interface_class=7)]
     _patch_find(monkeypatch, devs)
-    with pytest.raises(ValueError, match="Multiple TSPL printers") as exc:
+    with pytest.raises(ValueError, match="Multiple label printers") as exc:
         Conn.autodetect()
     # Each candidate is offered as a copy-paste PRINTER_USB selector.
     assert "PRINTER_USB=vid:2d37:pid:62de" in str(exc.value)
     assert "PRINTER_USB=vid:1234:pid:5678" in str(exc.value)
+
+
+# --------------------------------------------------------------------------- #
+#  Writing: blockwise, checked, never blindly re-sent
+# --------------------------------------------------------------------------- #
+class FakeEndpoint:
+    """USB endpoint stand-in. ``plan`` scripts each write call: an int caps the
+    bytes accepted, an exception is raised. Without a plan every block is
+    accepted whole. Reads pop from ``replies`` (``None`` = timeout)."""
+
+    def __init__(self, plan=None, replies=None):
+        self.plan = list(plan or [])
+        self.blocks: list[bytes] = []
+        self.timeouts: list = []
+        self.replies = list(replies or [])
+
+    def write(self, data, timeout=None):
+        self.timeouts.append(timeout)
+        step = self.plan.pop(0) if self.plan else None
+        if isinstance(step, Exception):
+            raise step
+        data = bytes(data)
+        accepted = len(data) if step is None else min(step, len(data))
+        self.blocks.append(data[:accepted])
+        return accepted
+
+    def read(self, max_length, timeout=None):
+        if not self.replies:
+            raise usb.core.USBTimeoutError("timeout", errno=110)
+        item = self.replies.pop(0)
+        if item is None:
+            raise usb.core.USBTimeoutError("timeout", errno=110)
+        return item
+
+
+def _connected(ep_out, ep_in=None, **kwargs) -> Conn:
+    con = Conn(FakeDev(), **kwargs)
+    con.ep_out = ep_out
+    con.ep_in = ep_in or FakeEndpoint()
+    return con
+
+
+def test_send_writes_in_blocks_with_timeout():
+    ep = FakeEndpoint()
+    con = _connected(ep, write_chunk_size=4, write_timeout_ms=1234)
+    payload = bytes(range(10))
+    assert con.send(payload, raw=True) == 10
+    assert ep.blocks == [payload[0:4], payload[4:8], payload[8:10]]
+    assert ep.timeouts == [1234, 1234, 1234]
+
+
+def test_send_continues_after_short_write():
+    # The device accepts only 3 of 8 bytes: the rest must follow, not get lost.
+    ep = FakeEndpoint(plan=[3])
+    con = _connected(ep, write_chunk_size=8)
+    payload = b"ABCDEFGH"
+    con.send(payload, raw=True)
+    assert b"".join(ep.blocks) == payload
+
+
+def test_send_raises_instead_of_resending_a_partial_job(monkeypatch):
+    ep = FakeEndpoint(plan=[None, usb.core.USBError("pipe", errno=32)])
+    con = _connected(ep, write_chunk_size=4)
+    monkeypatch.setattr(con, "connect", lambda *a, **k: pytest.fail("must not reconnect"))
+    with pytest.raises(connection.PrinterWriteError, match="after 4 of 10 bytes"):
+        con.send(bytes(10), raw=True)
+    # Only the first block went out; nothing was written twice.
+    assert b"".join(ep.blocks) == bytes(4)
+
+
+def test_send_timeout_on_first_block_is_not_retried(monkeypatch):
+    # A timeout may hide a partial transfer, so even the first block is not resent.
+    ep = FakeEndpoint(plan=[usb.core.USBTimeoutError("timeout", errno=110)])
+    con = _connected(ep)
+    monkeypatch.setattr(con, "connect", lambda *a, **k: pytest.fail("must not reconnect"))
+    with pytest.raises(connection.PrinterWriteError, match="after 0 of 3 bytes"):
+        con.send(b"abc", raw=True)
+
+
+def test_send_reconnects_once_when_nothing_was_sent(monkeypatch):
+    ep = FakeEndpoint(plan=[usb.core.USBError("no device", errno=19)])
+    con = _connected(ep)
+    calls = []
+    monkeypatch.setattr(con, "connect", lambda *a, **k: calls.append(1))
+    con.send(b"abc", raw=True)
+    assert calls == [1]
+    assert ep.blocks == [b"abc"]
+
+
+def test_send_zero_bytes_accepted_raises():
+    ep = FakeEndpoint(plan=[0])
+    con = _connected(ep)
+    with pytest.raises(connection.PrinterWriteError, match="stalled"):
+        con.send(b"abc", raw=True)
+
+
+# --------------------------------------------------------------------------- #
+#  Reading: drain + multi-packet replies
+# --------------------------------------------------------------------------- #
+def test_query_until_drains_stale_bytes_and_joins_packets():
+    ep_in = FakeEndpoint(replies=[b"stale", None, b"\x02part1", b"part2\x03", b"tail"])
+    ep_out = FakeEndpoint()
+    con = _connected(ep_out, ep_in)
+    reply = con.query_until(b"~HI", lambda r: b"\x03" in r, timeout_s=1.0)
+    assert reply == b"\x02part1part2\x03"
+    assert ep_out.blocks == [b"~HI"]  # sent raw, no newline
+
+
+def test_query_until_returns_partial_reply_on_timeout():
+    ep_in = FakeEndpoint(replies=[None, b"\x02abc"])
+    con = _connected(FakeEndpoint(), ep_in)
+    reply = con.query_until(b"~HS", lambda r: r.count(b"\x03") >= 3, timeout_s=0.3)
+    assert reply == b"\x02abc"
+
+
+def test_legacy_class_name_is_an_alias():
+    assert connection.TSPLPrinterConnectionUSB is connection.PrinterConnectionUSB
+    assert connection.KNOWN_TSPL_VENDORS is connection.KNOWN_PRINTER_VENDORS

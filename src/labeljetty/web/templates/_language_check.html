@@ -1,0 +1,9 @@
+{% if error %}
+  <div class="hint" style="color:var(--err)">Language check failed: {{ error }}</div>
+{% elif result %}
+  {% set color = {"ok": "var(--ok)", "warn": "var(--warn)", "error": "var(--err)"}[result.level] %}
+  <div class="hint" style="color:{{ color }}">{{ result.message }}</div>
+  {% if result.raw_response %}
+    <div class="hint mono">printer replied: {{ result.raw_response | replace("\x02", "") | replace("\x03", "") | trim }}</div>
+  {% endif %}
+{% endif %}

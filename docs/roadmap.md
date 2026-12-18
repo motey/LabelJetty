@@ -9,6 +9,14 @@ how it all fits together. This page tracks what's planned next.
 
 ## Recently shipped
 
+- **ZPL support** - set `PRINTER_LANGUAGE=zpl` for printers in ZPL mode (the reference 420B
+  can be switched into it, and then ignores TSPL). Labels go out as one compressed `^GFA`
+  bitmap (in bands on labels taller than ~125 mm), barcodes print exactly as previewed, status comes from `~HS`, and a *Check printer
+  language* button asks the printer which language it speaks. Along with it: chunked, checked
+  USB writes that never re-send half a job, sharper black-and-white images and barcodes, and
+  status polling that no longer collides with a running print. See
+  [Printer language](configuration.md#printer-language-tspl-or-zpl).
+
 - **Config via the web UI** - set `SETTINGS_UI_ENABLED=true` for a `/ui/settings` page that
   edits the operational settings (label defaults/profiles, printer selector, Homebox, job
   retention, log level) at runtime. Edits are stored in the database and **override env vars**
@@ -17,7 +25,7 @@ how it all fits together. This page tracks what's planned next.
   settings are one metadata flag. See [Settings via the web UI](configuration.md#settings-via-the-web-ui).
 
 - **Printer auto-discovery** - leave `PRINTER_USB` unset and LabelJetty auto-detects a
-  connected TSPL printer (matching known vendor ids and USB printer-class devices). It uses
+  connected label printer (matching known vendor ids and USB printer-class devices). It uses
   the printer when exactly one is found, and lists candidates as copy-paste selectors when
   several are. Run `labeljetty-testbench list-printers` to see what it finds. See
   [Find your printer](advanced-usage.md#find-your-printer).
@@ -49,6 +57,21 @@ The operational settings page shipped (see [Recently shipped](#recently-shipped)
 On my printer any images are very dark. Lets have a gamme slider for image printing to make images brighter
 
 
+### ZPL — follow-ups
+
+- **Device actions as worker control jobs**: feed, reset (`~JR` / `^JUF`), and maybe switching
+  the printer back to TSPL, queued through the worker instead of run from a web handler. Needs
+  verification on real hardware first: it is not known which of these commands the 420B
+  firmware honours.
+- **Native ZPL barcodes** (`^BC`, `^BE`, … with `^FH` escaping) as an option, for printers
+  where printer-rendered bars are preferred over the image path.
+- **Media settings** (`^MN`, `^MT`, darkness) for printers whose stored defaults are wrong
+  after a factory reset.
+- **Recovery after an interrupted job**: if a USB write fails halfway, the printer may still
+  hold the unfinished job (a TSPL `BITMAP` waiting for its remaining bytes would swallow the
+  start of the next job). The job is reported as failed and never re-sent, but nothing resets
+  the printer's parser yet.
+
 ## Possible / under consideration
 
 These are ideas, not commitments (carried over from [Design → Non-goals](design.md#non-goals)):
@@ -66,5 +89,5 @@ These are ideas, not commitments (carried over from [Design → Non-goals](desig
 
 ## Explicit non-goals
 
-See [Design → Non-goals](design.md#non-goals): replacing CUPS / being a full spooler, supporting
-non-TSPL languages (ZPL/EPL), and cloud / multi-tenant hosting.
+See [Design → Non-goals](design.md#non-goals): replacing CUPS / being a full spooler, printer
+languages beyond TSPL and ZPL, and cloud / multi-tenant hosting.
