@@ -40,15 +40,22 @@ src/labeljetty/
 ├── app.py               # wires everything together; the `labeljetty` entry point
 ├── version.py           # runtime version resolution (see BUILD.md)
 ├── testbench.py         # the manual hardware CLI (`labeljetty-testbench`)
-├── printer/             # connection + library layer - knows TSPL, zero internal deps
-│   ├── connection.py    #   raw USB I/O + device discovery
-│   ├── tspl.py          #   TSPLPrinter: render → TSPL command streams
+├── printer/             # connection + library layer - knows TSPL/ZPL, zero internal deps
+│   ├── connection.py    #   raw USB I/O (blockwise writes, drain/query) + device discovery
+│   ├── label_printer.py #   LabelPrinter: render → 1-bit bitmap → encoder
+│   ├── encoders.py      #   PrinterEncoder interface + create_encoder()
+│   ├── tspl.py          #   TSPLEncoder: TSPL jobs, ESC !? status byte
+│   ├── zpl.py           #   ZPLEncoder: ^GFA jobs (rle/hex/z64), ~HS / ~HI parsing
+│   ├── status.py        #   PrinterStatus, the language-neutral status model
+│   ├── actions.py       #   device actions that print nothing (language check)
 │   └── render.py        #   bitmap rendering (pdf/png/text/markdown/barcode/qr)
 ├── core/                # persistence: SQLModel models, engine, logging
-│   ├── db.py            #   PrintJob / WorkerStatus models
+│   ├── db.py            #   PrintJob / WorkerStatus / PrinterStatusCache models
+│   ├── device_lock.py   #   cross-process lock around the USB device
 │   └── sqltypes.py      #   custom SqlJsonText type
 ├── service/             # the background print worker
-│   └── worker.py
+│   ├── worker.py
+│   └── printer_status.py #  status probe for the web side (never blocks on a running job)
 ├── integrations/        # optional integrations
 │   └── homebox.py       #   Homebox client (v0.26 entities + labelmaker)
 └── web/                 # interface layer
@@ -63,7 +70,8 @@ src/labeljetty/
 Console entry points (defined in [`pyproject.toml`](../pyproject.toml)): `labeljetty` (the
 service), `labeljetty-testbench` (the hardware CLI), `labeljetty-hash-password`.
 
-Imports are **package-qualified**: `from labeljetty.printer import TSPLPrinter`.
+Imports are **package-qualified**: `from labeljetty.printer import LabelPrinter`. The old names
+(`TSPLPrinter`, `TSPLPrinterConnectionUSB`, `TSPLPrinterStatusMessage`) remain as aliases.
 
 > Read the **[Design](design.md)** doc first - it explains the layers and the decisions behind
 > them, which makes the code far easier to navigate.
@@ -93,7 +101,7 @@ There are two complementary layers: a fully automated suite for everything, and 
 [testbench](#real-world-print-tests-with-the-testbench) for the one thing we never automate -
 real printing.
 
-The automated suite (`tests/`) is hardware-free: it covers the TSPL command builder, rendering,
+The automated suite (`tests/`) is hardware-free: it covers the TSPL and ZPL encoders, rendering,
 persistence, the print-service worker, the Homebox client, and every REST + web-UI endpoint. It
 needs no `.env`, printer, or network - `tests/conftest.py` redirects config at a throwaway temp
 directory and fakes the USB/Homebox/worker boundaries before any `labeljetty` import.
@@ -126,9 +134,9 @@ and 3.12, with no secrets or services required.
 ## Real-world print tests with the testbench
 
 [`src/labeljetty/testbench.py`](../src/labeljetty/testbench.py) (the `labeljetty-testbench`
-command) drives the `TSPLPrinter` library directly - either against the real USB printer or in
-`--dry-run` mode, where the generated TSPL is printed to stdout instead of being sent to the
-device. It's how you check label positioning/sizing on real hardware, which is intentionally
+command) drives the `LabelPrinter` library directly - either against the real USB printer or in
+`--dry-run` mode, where the generated TSPL or ZPL is printed to stdout instead of being sent to
+the device. `--language` picks the printer language (default: `PRINTER_LANGUAGE`). It's how you check label positioning/sizing on real hardware, which is intentionally
 never automated.
 
 Run everything **from the repository root**.
@@ -138,6 +146,10 @@ Run everything **from the repository root**.
 ```sh
 # Alignment/ruler test pattern as TSPL to stdout
 uv run labeljetty-testbench --dry-run pattern
+
+# ... or as ZPL (^GFA graphic, compressed by default)
+uv run labeljetty-testbench --dry-run --language zpl pattern
+uv run labeljetty-testbench --dry-run --language zpl --zpl-encoding hex pattern
 
 # The other renderers
 uv run labeljetty-testbench --dry-run text "Hello world"
@@ -156,7 +168,9 @@ Global options apply to every subcommand:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--dry-run` | off | Print TSPL to stdout instead of sending to the printer |
+| `--dry-run` | off | Print TSPL/ZPL to stdout instead of sending to the printer |
+| `--language` | from env | `tspl` or `zpl` (`PRINTER_LANGUAGE`, else `tspl`) |
+| `--zpl-encoding` | from env | `^GFA` data encoding: `rle`, `hex` or `z64` (`ZPL_GRAPHIC_ENCODING`, else `rle`) |
 | `--width-mm` | from env | Label width in mm (`DEFAULT_LABEL_WIDTH_MM`, else 100) |
 | `--height-mm` | from env | Label height in mm (`DEFAULT_LABEL_HEIGHT_MM`, else 30) |
 | `--dpi` | from env | Printer resolution (`DEFAULT_DPI`, else 203) |
@@ -180,11 +194,19 @@ uv run labeljetty-testbench --width-mm 57 --height-mm 32 pattern
 uv run labeljetty-testbench status
 
 # Diagnose whether this printer answers status queries at all
+# (sends ESC !? for TSPL, ~HS for ZPL)
 uv run labeljetty-testbench probe
+
+# Does the printer answer in ZPL? (~HI; compare with PRINTER_LANGUAGE)
+uv run labeljetty-testbench identify
+
+# Feed one blank label (TSPL FORMFEED / ZPL ~PH)
+uv run labeljetty-testbench feed
 
 # Send arbitrary bytes for debugging
 uv run labeljetty-testbench raw '1b213f'          # hex
 uv run labeljetty-testbench raw '~!T' --text      # literal text
+uv run labeljetty-testbench raw '~HS' --text      # ZPL host status
 ```
 
 The **`pattern`** command is the quickest way to validate geometry: a correctly configured label
@@ -204,7 +226,7 @@ BASE=http://127.0.0.1:8888/api   # match your configured host/port
 curl -s $BASE/worker/status                          # worker health
 curl -s -X POST $BASE/print/png -F file=@tests/fixtures/label_test.png
 curl -s "$BASE/jobs?limit=10"                        # inspect the queue
-curl -s $BASE/printer/status                          # {reachable, status_supported, status}
+curl -s $BASE/printer/status                          # {reachable, status_supported, status, busy, ...}
 ```
 
 ## Conventions

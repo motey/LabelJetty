@@ -1,9 +1,9 @@
 # Testing
 
 This project ships an **automated test harness** that covers every layer of the
-service - the TSPL command builder, headless rendering, the persistence layer,
-the print-service worker, the Homebox client, and every REST API + web-UI
-endpoint.
+service - the TSPL and ZPL encoders, the status parsers, headless rendering,
+the persistence layer, the print-service worker, the Homebox client, and every
+REST API + web-UI endpoint.
 
 > **The one thing we never automate is real printing.** Driving physical
 > hardware lives in the manual [`testbench`](#manual-hardware-testing) CLI.
@@ -50,6 +50,9 @@ No `.env`, database, USB device, or Homebox server is required - see
 # Everything
 uv run python -m pytest
 
+# If `uv run` re-syncs and drops the dev group, skip the sync:
+uv run --no-sync python -m pytest
+
 # A single file / test
 uv run python -m pytest tests/test_api.py
 uv run python -m pytest tests/test_api.py::test_print_text_enqueues
@@ -93,9 +96,16 @@ environment variables that redirect the config at a throwaway temp directory:
 Nothing in the suite opens a USB device or makes a network call:
 
 - **Rendering** runs through the library's `dry_run_mode` / connection-less path.
-- **The printer** is replaced by `FakeConnection` (a fixture), which records the
-  TSPL bytes it would send and returns a configurable status byte - so the real
-  `TSPLPrinter` status/print code path is exercised without hardware.
+- **The printer** is replaced by `FakeConnection` (a fixture). It records every
+  command it is sent, both as the caller passed it (`sent`) and as the bytes that
+  would go over the wire (`wire`, after the same `_to_wire` encoding the real
+  connection uses). Its replies depend on the command: the TSPL status query
+  `ESC !?` gets a configurable status byte, any other command can be mapped to a
+  canned reply (`responses`, e.g. the real `~HI` / `~HS` answers of a ZPL printer,
+  optionally split into several USB packets), and `stale` bytes can be left in
+  the read buffer to check that queries drain them first. The real `drain()` /
+  `query_until()` of the USB connection run on top of it, so the actual
+  `LabelPrinter` print and status code paths are exercised without hardware.
 - **USB discovery** (`usb.core.find`) is monkeypatched with fake devices.
 - **Homebox HTTP** (`urllib`) is monkeypatched; the UI tests swap in a fake
   `HomeboxClient`.
@@ -114,33 +124,40 @@ The temp tree is removed in `pytest_sessionfinish`.
 | `fresh_db` *(autouse)* | drops + recreates all tables before each test |
 | `app` / `client` | a fresh FastAPI app and a `TestClient` (lifespan run) |
 | `worker_running` | marks the worker "running" so enqueue endpoints proceed |
-| `fake_connection` | a healthy `FakeConnection` (status byte `0x00`) |
+| `fake_connection` | a healthy TSPL `FakeConnection` (status byte `0x00`) |
 | `patch_printer_connection` | makes `config.get_printer_connection()` return the fake |
 | `make_job` | factory to insert a `PrintJob` row |
-| `status_message` | factory for `TSPLPrinterStatusMessage` from a raw byte |
+| `status_message` | factory for a `PrinterStatus` from a raw TSPL status byte |
+| `ZPL_HI_REPLY`, `ZPL_HS_LINE1..3`, `ZPL_HS_REPLY` | module constants: replies captured from a real ZPL-mode printer |
 | `image_dir` | per-test temp image-storage dir |
 
-`FakeConnection` is importable from `tests.conftest` for direct unit tests of
-the TSPL layer.
+`FakeConnection` and the ZPL reply constants are importable from
+`tests.conftest` for direct unit tests of the printer layer.
 
 ## What's covered
 
 | File | Layer under test |
 |---|---|
 | `test_config.py` | config validation, helpers, `PRINTER_USB` → connection dispatch |
-| `test_status_message.py` | TSPL status-byte bit-flag decoding |
+| `test_settings.py` | the settings UI overlay (DB values over env), incl. `PRINTER_LANGUAGE` |
+| `test_status_message.py` | `PrinterStatus`: TSPL status-byte decoding, error messages, old stored rows |
 | `test_render.py` | headless rendering of every job type → label-sized 1-bit PNG |
 | `test_tspl.py` | TSPL command stream (via `FakeConnection`), status, 1-bit prep |
-| `test_connection.py` | USB device lookup + wire encoding (mocked `usb.core`) |
-| `test_db.py` | `PrintJob` status machine, paths, JSON/status round-trip |
-| `test_worker.py` | job dispatch, queue ordering, worker status, cleanup, print path |
+| `test_zpl.py` | ZPL `^GFA` jobs (pixel-exact round trip for rle/hex/z64, polarity, row width), `~HS` / `~HI` parsing |
+| `test_barcode.py` | barcodes drawn as images (integer module widths, quiet zone, unsupported types) |
+| `test_monochrome.py` | threshold vs. dithering (`MONOCHROME_MODE`, bilevel detection) |
+| `test_printer_status.py` | status probe (busy/cached), device lock, language check |
+| `test_connection.py` | USB device lookup, wire encoding, blockwise writes and partial-write errors (mocked `usb.core`) |
+| `test_db.py` | `PrintJob` status machine, paths, JSON/status round-trip, loading old status rows |
+| `test_worker.py` | job dispatch, queue ordering, worker status, cleanup, print path, language switch per job |
 | `test_homebox.py` | Homebox entity parsing + HTTP behavior (mocked `urllib`) |
 | `test_api.py` | every REST endpoint, incl. auth enforcement & 503/404 paths |
 | `test_ui.py` | web-UI routes: login flow, preview, enqueue, fragments, Homebox |
 | `test_auth.py` | the `require_access` auth seam, providers, password hashing |
 
 Deliberately **not** covered (cannot run without hardware or a subprocess, and
-would only test the OS/libusb): the real USB read/write in `connection.py`, the
+would only test the OS/libusb): the real libusb calls in `connection.py` (the
+blockwise write logic around them is tested against a fake device), the
 multiprocessing watchdog in `worker.py`, the uvicorn boot in `app.py`, and the
 manual `testbench.py`.
 
@@ -149,7 +166,8 @@ manual `testbench.py`.
 Real printing is **never** part of the automated suite. To exercise a physical
 printer use the testbench CLI, documented in
 [Developing → Real-world print tests](developing.md#real-world-print-tests-with-the-testbench)
-(dry-run, the test pattern, per-type renderers, status/probe).
+(dry-run, the test pattern, per-type renderers, status/probe, `identify` for
+the ZPL language check).
 
 If you add automated tests that *do* require a real printer, mark them
 `@pytest.mark.hardware`. They are deselected by default (`-m "not hardware"`)
@@ -167,7 +185,7 @@ against Python 3.11 and 3.12:
 1. installs the DejaVu fonts (needed by the text renderer),
 2. installs `uv` and the matching Python,
 3. `uv sync --group dev`,
-4. `uv run python -m pytest --cov=labeljetty --cov-report=term-missing`.
+4. `uv run --no-sync python -m pytest --cov=labeljetty --cov-report=term-missing`.
 
 Because the harness is fully self-isolating, CI needs **no secrets, services,
 or `.env`** - and the `hardware` marker keeps real-printer tests out of CI
@@ -180,7 +198,9 @@ automatically.
 - For endpoint tests, use the `client` fixture; add `worker_running` if the
   route enqueues a job.
 - To test printer behavior, use `FakeConnection` (or `patch_printer_connection`
-  for endpoints) - **never** reach for a real device.
+  for endpoints) - **never** reach for a real device. For ZPL, pass
+  `FakeConnection(status_byte=None, responses={b"~HS": ZPL_HS_REPLY})` and
+  assert on `con.wire`, the bytes that would actually be sent.
 - Need a tweaked config? Build one with `Config(_env_file=None, PRINTER_USB=...,
   ...)` and `monkeypatch.setattr` it onto the module that reads it (e.g.
   `labeljetty.web.auth.config`). Note that `Config` is a pydantic model:

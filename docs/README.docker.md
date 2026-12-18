@@ -1,6 +1,6 @@
 # 🏷️ LabelJetty
 
-**Turn a cheap, USB-only TSPL thermal label printer into a smart, network-accessible label
+**Turn a cheap, USB-only thermal label printer (TSPL or ZPL) into a smart, network-accessible label
 printer** - drive it from your phone, desktop, or another machine over your LAN. It talks to the
 printer **directly over USB** (no CUPS, no vendor driver) and gives you a mobile-first web UI, a
 REST API, and a Python library for printing PNGs, PDFs, text, markdown, barcodes and QR codes.
@@ -42,7 +42,7 @@ Then open **http://localhost:8888/**.
   devices show up live. Permissions are still governed by a host **udev rule** you set once, see
   [Manual Docker setup](https://github.com/motey/LabelJetty/blob/main/docs/advanced-usage.md#grant-usb-access).
 - **`PRINTER_USB`** selects which USB device is your printer. Leave it **unset** to auto-detect a
-  single connected TSPL printer, or pin one with `vid:<vendor>:pid:<product>` (the robust form;
+  single connected label printer, or pin one with `vid:<vendor>:pid:<product>` (the robust form;
   find yours with `lsusb`).
 - **`./data:/data`** persists the SQLite job DB and stored images.
 
@@ -92,7 +92,8 @@ Watchtower auto-updates) are in
 - **No authentication by default** - fine on a trusted home LAN, but turn on `AUTH_MODE=protected`
   before exposing it to an untrusted network.
 - **Reference hardware is a Vretti 420B** (Poskey-class TSPL, ~203 dpi). It should work with any
-  USB TSPL printer; feedback/PRs for other models are welcome.
+  USB TSPL or ZPL printer (set `PRINTER_LANGUAGE=zpl` for ZPL); feedback/PRs for other models are
+  welcome.
 
 ## More information
 

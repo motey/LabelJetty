@@ -11,8 +11,10 @@ any Linux host with a USB port works.
 
 ## 1. Get a printer
 
-You need a USB printer that speaks **TSPL** (~203 dpi is typical). The reference device is a
-cheap **Vretti 420B** (USB id `2d37:62de`); any genuine TSPL-over-USB printer should work. See
+You need a USB label printer that speaks **TSPL** or **ZPL** (~203 dpi is typical). The
+reference device is a cheap **Vretti 420B** (USB id `2d37:62de`); any genuine TSPL- or
+ZPL-over-USB printer should work. LabelJetty assumes TSPL; for a ZPL printer set
+`PRINTER_LANGUAGE=zpl` (see [Configuration](configuration.md#printer-language-tspl-or-zpl)). See
 [Hardware](hardware.md) for what to buy and which clones are equivalent.
 
 ## 2. Install
@@ -25,7 +27,7 @@ installs Docker, detects your connected printer and writes a matching USB udev r
 curl -fsSL https://raw.githubusercontent.com/motey/LabelJetty/main/deploy/install.sh | bash
 ```
 
-It **auto-detects a single connected TSPL printer**, so there's nothing to configure for the
+It **auto-detects a single connected label printer**, so there's nothing to configure for the
 common case. The script is idempotent (safe to re-run to update). To read it before piping to a
 shell, or for its tunables (`PRINTER_USB` to pin a device, `LABELJETTY_DIR`, label size), see
 [Install](../README.md#-install).

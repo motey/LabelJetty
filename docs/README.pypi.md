@@ -1,6 +1,6 @@
 # 🏷️ LabelJetty
 
-**Turn a cheap, USB-only TSPL thermal label printer into a smart, network-accessible label
+**Turn a cheap, USB-only thermal label printer (TSPL or ZPL) into a smart, network-accessible label
 printer** - drive it from your phone, desktop, or another machine over your LAN. It talks to the
 printer **directly over USB** (no CUPS, no vendor driver) and gives you a mobile-first web UI, a
 REST API, and a Python library for printing PNGs, PDFs, text, markdown, barcodes and QR codes.
@@ -21,7 +21,7 @@ This gives you three commands:
 - `labeljetty-testbench` - drives the printer library directly (real device or dry-run)
 - `labeljetty-hash-password` - generates a password hash for a login user
 
-You need **Python 3.11+**, **libusb**, and a USB **TSPL** printer. `PRINTER_USB` auto-detects a
+You need **Python 3.11+**, **libusb**, and a USB **TSPL or ZPL** label printer. `PRINTER_USB` auto-detects a
 single connected printer; pin one (e.g. `PRINTER_USB=vid:2d37:pid:62de`, found via `lsusb`) in a
 `.env` or the environment if you have several. Then run `labeljetty` and open
 **http://localhost:8888/**. The
@@ -36,7 +36,8 @@ are covered under Advanced usage.
 - **No authentication by default** - fine on a trusted home LAN, but turn on `AUTH_MODE=protected`
   before exposing it to an untrusted network.
 - **Reference hardware is a Vretti 420B** (Poskey-class TSPL, ~203 dpi). It should work with any
-  USB TSPL printer; feedback/PRs for other models are welcome.
+  USB TSPL or ZPL printer (set `PRINTER_LANGUAGE=zpl` for ZPL); feedback/PRs for other models are
+  welcome.
 
 ## More information
 
