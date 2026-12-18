@@ -254,9 +254,11 @@ def test_parse_hs_real_line1_only():
 
 
 def test_parse_hs_full_reply():
+    # The real idle reply of the 420B clone: ready, although its "labels
+    # remaining" field is non-zero.
     status = parse_hs(ZPL_HS_REPLY)
-    assert status.ready
-    assert status.labels_remaining == 0
+    assert status.ready and not status.printing
+    assert status.labels_remaining == 273504
     assert status.error_message() is None
 
 
@@ -281,6 +283,14 @@ def test_parse_hs_flags(line1, line2, attr, blocks):
     assert status.error is blocks
     assert status.paper_jam is False  # ~HS has no jam flag
     assert status.error_message()
+
+
+def test_parse_hs_labels_remaining_alone_is_not_printing():
+    status = parse_hs(
+        b"\x02150,0,0,1195,000,0,0,0,000,0,0,0\x03"
+        b"\x02000,0,0,0,0,2,6,0,00000003,1,000\x03" + ZPL_HS_LINE3
+    )
+    assert status.ready and not status.printing
 
 
 def test_parse_hs_printing_is_derived_and_not_an_error():
@@ -308,7 +318,7 @@ def test_get_status_over_several_packets():
     packets = [ZPL_HS_REPLY[:7], ZPL_HS_REPLY[7:40], ZPL_HS_REPLY[40:]]
     printer, con = make_zpl_printer(responses={b"~HS": packets})
     status = printer.get_status()
-    assert status.ready and status.labels_remaining == 0
+    assert status.ready and status.labels_remaining == 273504
     assert con.wire == [b"~HS"]
 
 

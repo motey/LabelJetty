@@ -329,8 +329,10 @@ def parse_hs(reply: bytes) -> Optional[PrinterStatus]:
 
     Returns ``None`` without string 1. Without string 2 (a partial reply),
     head-open and ribbon-out are reported as False. ``~HS`` has no "printing"
-    flag; it is derived from formats waiting in the buffer and labels left in
-    the batch. "Paper jam" does not exist in ``~HS`` and is always False.
+    flag; it is derived from formats waiting in the buffer only. "Labels
+    remaining" is reported but not used: the 420B clone (firmware 1.037)
+    answers 00273504 there while idle. "Paper jam" does not exist in ``~HS``
+    and is always False.
     """
     line1, line2, _line3 = _hs_lines(reply)
     if line1 is None:
@@ -355,7 +357,7 @@ def parse_hs(reply: bytes) -> Optional[PrinterStatus]:
         ribbon_out = flag(line2[3])
         labels_remaining = int(line2[8])
 
-    printing = formats > 0 or bool(labels_remaining)
+    printing = formats > 0
     other_error = corrupt_ram or over_temp
     ready = not (
         paper_out

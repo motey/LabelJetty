@@ -112,12 +112,13 @@ def worker_running():
 
 
 # Real replies captured from the reference printer (Xprinter-clone "420B",
-# firmware 1.037, in ZPL mode). ~HS strings 2 and 3 were not captured; they
-# follow the ZPL manual's layout with all flags clear.
+# firmware 1.037, in ZPL mode), idle with paper loaded. Note string 2: the
+# "labels remaining" field reads 00273504 while nothing prints (apparently a
+# counter on this clone), so it must not be taken as "printing".
 ZPL_HI_REPLY = b"\x02420B,V1.037,8.0,2631KB\x03\r\n"
 ZPL_HS_LINE1 = b"\x02150,0,0,1195,000,0,0,0,000,0,0,0\x03\r\n"
-ZPL_HS_LINE2 = b"\x02000,0,0,0,0,2,6,0,00000000,1,000\x03\r\n"
-ZPL_HS_LINE3 = b"\x021234,0\x03\r\n"
+ZPL_HS_LINE2 = b"\x02000,0,0,0,0,2,0,0,00273504,1,000\x03\r\n"
+ZPL_HS_LINE3 = b"\x028888,0\x03\r\n"
 ZPL_HS_REPLY = ZPL_HS_LINE1 + ZPL_HS_LINE2 + ZPL_HS_LINE3
 
 
