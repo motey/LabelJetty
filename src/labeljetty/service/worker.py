@@ -1,4 +1,3 @@
-from operator import is_
 from typing import Optional, Dict, Literal
 from sqlmodel import select
 import time
@@ -11,7 +10,7 @@ from sqlalchemy.sql.operators import is_
 from pydantic import BaseModel
 
 from labeljetty.core.db import get_session, PrintJob, WorkerStatus, init_db
-from labeljetty.printer import TSPLPrinter, TSPLPrinterConnectionUSB
+from labeljetty.printer import LabelPrinter
 from labeljetty.core.logging import get_logger
 
 from labeljetty.config import get_config, reload_config
@@ -228,24 +227,28 @@ class PrintService:
             # This worker is a separate process, so settings changed via the web
             # UI don't reach it through reload_config() there. Refresh from the DB
             # overlay per job (jobs are human-paced — the extra read is negligible)
-            # so the printer selector and geometry defaults stay current.
+            # so the printer selector, printer language and geometry defaults
+            # stay current without a restart.
             reload_config()
 
             con = config.get_printer_connection()
             con.connect()
-            printer = TSPLPrinter(
-                connection=con,
-                label_width_mm=job.label_width_mm or config.DEFAULT_LABEL_WIDTH_MM,
-                label_height_mm=job.label_height_mm or config.DEFAULT_LABEL_HEIGHT_MM,
-                dpi=job.dpi or config.DEFAULT_DPI,
+            printer = config.create_printer(
+                con,
+                label_width_mm=job.label_width_mm,
+                label_height_mm=job.label_height_mm,
+                dpi=job.dpi,
             )
 
             printer.wait_until_ready(timeout=60)
             self._dispatch(printer, job)
             printer.wait_until_ready(10)
 
-            job.printer_status_on_finished = printer.get_status()
-            job.error = printer.get_error_message()
+            # Read the status once and derive the error message from that same
+            # reading: two queries could disagree (and cost two round trips).
+            status = printer.get_status()
+            job.printer_status_on_finished = status
+            job.error = printer.get_error_message(status) if status else None
 
         except Exception as e:
             log.error(f"Print job failed: {e}")
@@ -258,8 +261,8 @@ class PrintService:
             self.save_print_job(job)
 
     @staticmethod
-    def _dispatch(printer: TSPLPrinter, job: PrintJob):
-        """Route a job to the matching TSPLPrinter renderer."""
+    def _dispatch(printer: LabelPrinter, job: PrintJob):
+        """Route a job to the matching LabelPrinter renderer."""
         params: dict = job.params or {}
         copies: int = job.copies or 1
         job_type = job.job_type
@@ -293,7 +296,10 @@ class PrintService:
             )
         elif job_type == "markdown":
             printer.print_markdown(
-                params["text"], fit=params.get("fit", "fill"), rotate=rotate
+                params["text"],
+                fit=params.get("fit", "fill"),
+                rotate=rotate,
+                copies=copies,
             )
         elif job_type == "barcode":
             if params.get("text"):

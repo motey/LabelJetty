@@ -2,25 +2,40 @@
 """
 LabelJetty test bench.
 
-A small CLI to drive the TSPLPrinter library directly — against the real USB
-printer, or in --dry-run mode where the generated TSPL is printed to stdout
-instead of the device. Handy for verifying positioning/sizing on the Vretti.
+A small CLI to drive the LabelPrinter library directly — against the real USB
+printer, or in --dry-run mode where the generated TSPL or ZPL is printed to
+stdout instead of the device. Handy for verifying positioning/sizing.
 
-Label geometry defaults come from the config/env vars (DEFAULT_LABEL_WIDTH_MM,
-DEFAULT_LABEL_HEIGHT_MM, DEFAULT_DPI in the repo-root .env); pass
---width-mm / --height-mm / --dpi to override per run.
+Label geometry and the printer language default to the config/env vars
+(DEFAULT_LABEL_WIDTH_MM, DEFAULT_LABEL_HEIGHT_MM, DEFAULT_DPI, PRINTER_LANGUAGE,
+ZPL_GRAPHIC_ENCODING in the repo-root .env); pass --width-mm / --height-mm /
+--dpi / --language / --zpl-encoding to override per run. Settings saved in the
+web UI are not read here.
 
 Examples (run from the repository root):
 
     uv run labeljetty-testbench --dry-run pattern
+    uv run labeljetty-testbench --language zpl --dry-run text "Hello"
     uv run labeljetty-testbench --width-mm 50 --height-mm 30 pattern
     uv run labeljetty-testbench text "Hello world"
-    uv run labeljetty-testbench status
+    uv run labeljetty-testbench --language zpl status
+    uv run labeljetty-testbench identify
 """
 import argparse
 import sys
 
-from labeljetty.printer import TSPLPrinter
+from labeljetty.printer import LabelPrinter
+
+
+def _config_defaults() -> tuple[str, str]:
+    """PRINTER_LANGUAGE / ZPL_GRAPHIC_ENCODING from env/.env, else tspl/rle."""
+    try:
+        from labeljetty.config import Config
+
+        c = Config()
+        return c.PRINTER_LANGUAGE, c.ZPL_GRAPHIC_ENCODING
+    except Exception:
+        return "tspl", "rle"
 
 
 def _label_defaults() -> tuple[int, int, int]:
@@ -38,8 +53,8 @@ def _label_defaults() -> tuple[int, int, int]:
         return 100, 30, 203
 
 
-def build_printer(args) -> TSPLPrinter:
-    """Build a TSPLPrinter, honoring --dry-run / --usb / label geometry."""
+def build_printer(args) -> LabelPrinter:
+    """Build a LabelPrinter, honoring --dry-run / --usb / --language / geometry."""
     if args.dry_run:
         connection = None
     else:
@@ -51,12 +66,14 @@ def build_printer(args) -> TSPLPrinter:
         connection = config.get_printer_connection()
         connection.connect()
 
-    return TSPLPrinter(
+    return LabelPrinter(
         connection=connection,
         label_width_mm=args.width_mm,
         label_height_mm=args.height_mm,
         dpi=args.dpi,
         dry_run_mode=args.dry_run,
+        language=args.language,
+        zpl_graphic_encoding=args.zpl_encoding,
     )
 
 
@@ -71,17 +88,18 @@ def _read_loop(connection, attempts: int, timeout: int, read_len: int):
 
 
 def probe_status(printer) -> int:
-    """Send the TSPL real-time status query and report whether the printer answers.
+    """Send the status query of the selected language and show the raw reply.
 
-    Only the documented, side-effect-free status command <ESC>!? (0x1B 0x21 0x3F)
-    is sent. Useful to tell whether this printer implements USB status-read at all.
+    Only the side-effect-free status command is sent: <ESC>!? (0x1B 0x21 0x3F)
+    for TSPL, ~HS for ZPL. Useful to tell whether this printer implements USB
+    status-read at all, and how its reply arrives (packets, timing).
     """
     if printer.dry_run_mode:
         print("probe needs the real printer (do not pass --dry-run).", file=sys.stderr)
         return 2
 
     connection = printer.connection
-    cmd = b"\x1b!?"
+    cmd = printer.encoder.status_query()
     print(f"Sending status query {cmd!r} ({cmd.hex(' ')}) and reading replies...\n")
 
     got_any = False
@@ -89,23 +107,40 @@ def probe_status(printer) -> int:
         # Drain any stale bytes first, then send and read.
         connection.receive(timeout=50, max_length=64)
         connection.send(cmd, raw=True)
-        data = _read_loop(connection, attempts=3, timeout=timeout, read_len=64)
+        data = _read_loop(connection, attempts=3, timeout=timeout, read_len=1024)
         if data:
             got_any = True
             print(f"timeout={timeout:>4}ms -> {len(data)} byte(s): "
-                  f"hex={data.hex(' ')}  first=0x{data[0]:02x}")
+                  f"hex={data.hex(' ')}  first=0x{data[0]:02x}  repr={data!r}")
+            parsed = printer.encoder.parse_status(data)
+            print(f"            parsed: {parsed.model_dump() if parsed else None}")
         else:
             print(f"timeout={timeout:>4}ms -> (no reply)")
 
     print()
     if got_any:
         print("Printer answers the status query. If get_status() still fails, the "
-              "timing/length in TSPLPrinter.get_status may need tuning.")
+              "timing/length in the encoder's status_complete / status_timeout_s "
+              "may need tuning.")
         return 0
-    print("No reply to <ESC>!? — this printer likely does not support USB "
-          "status-read, or uses a different command. Try the 'raw' subcommand with "
-          "candidate queries, e.g.:  testbench.py raw '~!T' --text")
+    print(f"No reply to {cmd!r} — this printer likely does not support USB "
+          "status-read in this language, or is in the other language mode. Try "
+          "'identify' (ZPL ~HI) or the 'raw' subcommand.")
     return 1
+
+
+def identify(printer) -> int:
+    """Send ZPL ~HI and report whether the printer answers in ZPL."""
+    if printer.dry_run_mode:
+        print("identify needs the real printer (do not pass --dry-run).", file=sys.stderr)
+        return 2
+    from labeljetty.printer.actions import check_printer_language
+
+    result = check_printer_language(printer.connection, printer.language)
+    print(result.message)
+    if result.raw_response:
+        print(f"raw reply: {result.raw_response!r}")
+    return 0 if result.detected else 1
 
 
 def send_raw(printer, args) -> int:
@@ -136,18 +171,18 @@ def send_raw(printer, args) -> int:
 
 
 def list_printers() -> int:
-    """Print every auto-discovered TSPL printer as a copy-paste PRINTER_USB
+    """Print every auto-discovered label printer as a copy-paste PRINTER_USB
     selector. The diagnostic for the multi-printer case: pick one line and put
     it in your .env."""
-    from labeljetty.printer.connection import TSPLPrinterConnectionUSB as Conn
+    from labeljetty.printer.connection import PrinterConnectionUSB as Conn
 
     devices = Conn.discover()
     if not devices:
-        print("No TSPL printers detected. Connect the printer and power it on, "
+        print("No label printers detected. Connect the printer and power it on, "
               "then re-run. (`lsusb` lists all USB devices.)")
         return 1
 
-    print(f"Detected {len(devices)} candidate TSPL printer(s):\n")
+    print(f"Detected {len(devices)} candidate label printer(s):\n")
     for dev in devices:
         print(f"  PRINTER_USB={Conn.selector_for(dev)}   ({Conn.describe(dev)})")
     if len(devices) > 1:
@@ -157,11 +192,20 @@ def list_printers() -> int:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="TSPL library test bench")
+    parser = argparse.ArgumentParser(description="LabelJetty printer test bench")
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Print generated TSPL to stdout instead of sending to the device.",
+        help="Print the generated TSPL/ZPL to stdout instead of sending to the device.",
+    )
+    def_lang, def_enc = _config_defaults()
+    parser.add_argument(
+        "--language", choices=["tspl", "zpl"], default=def_lang,
+        help=f"Printer language (default {def_lang}, from PRINTER_LANGUAGE).",
+    )
+    parser.add_argument(
+        "--zpl-encoding", choices=["rle", "hex", "z64"], default=def_enc,
+        help=f"ZPL ^GFA data encoding (default {def_enc}, from ZPL_GRAPHIC_ENCODING).",
     )
     def_w, def_h, def_dpi = _label_defaults()
     parser.add_argument(
@@ -186,14 +230,20 @@ def main(argv=None) -> int:
 
     sub.add_parser(
         "list-printers",
-        help="Auto-discover connected TSPL printers and print PRINTER_USB selectors.",
+        help="Auto-discover connected label printers and print PRINTER_USB selectors.",
     )
     sub.add_parser("pattern", help="Print the alignment/ruler test pattern.")
     sub.add_parser("status", help="Query and print the live printer status.")
     sub.add_parser(
         "probe",
-        help="Diagnose status-read: send <ESC>!? with varied timeouts and show raw bytes.",
+        help="Diagnose status-read: send the language's status query (<ESC>!? or ~HS) "
+             "with varied timeouts and show raw bytes.",
     )
+    sub.add_parser(
+        "identify",
+        help="Send ZPL ~HI and report whether the printer answers in ZPL.",
+    )
+    sub.add_parser("feed", help="Feed one blank label (TSPL FORMFEED / ZPL ~PH).")
 
     p_raw = sub.add_parser(
         "raw",
@@ -201,7 +251,7 @@ def main(argv=None) -> int:
     )
     p_raw.add_argument(
         "data",
-        help="Bytes to send: hex like '1b213f', or text (use --text) like '~!T'.",
+        help="Bytes to send: hex like '1b213f', or text (use --text) like '~HS'.",
     )
     p_raw.add_argument(
         "--text",
@@ -209,7 +259,7 @@ def main(argv=None) -> int:
         help="Treat DATA as literal text instead of a hex string.",
     )
     p_raw.add_argument("--timeout", type=int, default=2000, help="Read timeout (ms).")
-    p_raw.add_argument("--read-len", type=int, default=64, help="Max bytes to read.")
+    p_raw.add_argument("--read-len", type=int, default=1024, help="Max bytes to read.")
 
     p_png = sub.add_parser("png", help="Print a PNG file.")
     p_png.add_argument("path")
@@ -288,6 +338,10 @@ def main(argv=None) -> int:
             print("message:", printer.get_error_message())
     elif cmd == "probe":
         return probe_status(printer)
+    elif cmd == "identify":
+        return identify(printer)
+    elif cmd == "feed":
+        printer.formfeed()
     elif cmd == "raw":
         return send_raw(printer, args)
     elif cmd == "png":

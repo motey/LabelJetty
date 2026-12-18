@@ -238,3 +238,31 @@ def test_checkbox_unchecked_saves_false(client, settings_enabled):
     resp = client.post("/ui/settings", data={"DEFAULT_DPI": "203"})
     assert resp.status_code == 200
     assert get_config().HOMEBOX_ENABLED is False
+
+
+# --------------------------------------------------------------------------- #
+#  Printer language
+# --------------------------------------------------------------------------- #
+def test_printer_language_is_a_printer_ui_field():
+    meta = ui_field_meta()
+    for name in ("PRINTER_LANGUAGE", "ZPL_GRAPHIC_ENCODING"):
+        assert meta[name]["group"] == "Printer"
+        assert meta[name]["restart"] is False  # the worker reloads per job
+    assert meta["MONOCHROME_MODE"]["group"] == "Label defaults"
+
+
+def test_printer_language_select_and_save(client, settings_enabled):
+    page = client.get("/ui/settings").text
+    assert 'name="PRINTER_LANGUAGE"' in page
+    assert ">zpl<" in page or 'value="zpl"' in page
+
+    resp = client.post("/ui/settings", data={"PRINTER_LANGUAGE": "zpl"})
+    assert resp.status_code == 200
+    assert get_config().PRINTER_LANGUAGE == "zpl"
+    assert json.loads(get_setting_overrides()["PRINTER_LANGUAGE"]) == "zpl"
+
+
+def test_printer_language_overlay_beats_env(monkeypatch):
+    monkeypatch.setenv("PRINTER_LANGUAGE", "tspl")
+    set_setting_overrides({"PRINTER_LANGUAGE": json.dumps("zpl")})
+    assert build_config().PRINTER_LANGUAGE == "zpl"

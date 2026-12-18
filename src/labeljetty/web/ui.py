@@ -253,6 +253,7 @@ async def ui_preview(
             height_mm=h,
             dpi=d,
             input_file_path=tmp_path,
+            monochrome=config.MONOCHROME_MODE,
         )
     except Exception as e:  # render errors → show inline, don't 500 the page
         log.warning(f"Preview render failed: {e}")
@@ -446,7 +447,8 @@ def ui_homebox_preview(
         tmp_path = Path(tmp.name)
     try:
         data = render_label_png_bytes(
-            job_type, params, width_mm=w, height_mm=h, dpi=d, input_file_path=tmp_path
+            job_type, params, width_mm=w, height_mm=h, dpi=d, input_file_path=tmp_path,
+            monochrome=config.MONOCHROME_MODE,
         )
     finally:
         tmp_path.unlink(missing_ok=True)

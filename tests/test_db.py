@@ -5,7 +5,8 @@ from datetime import datetime
 
 from labeljetty.core import db
 from labeljetty.core.db import PrintJob, get_session
-from labeljetty.printer.tspl import TSPLPrinterStatusMessage
+from labeljetty.printer.status import PrinterStatus
+from labeljetty.printer.tspl import TSPLPrinterStatusMessage  # legacy name still importable
 
 
 # --------------------------------------------------------------------------- #
@@ -55,7 +56,7 @@ def test_input_file_path_under_storage_dir():
 #  Round-trip through SQLite (incl. status serialization + JSON params)
 # --------------------------------------------------------------------------- #
 def test_roundtrip_persists_params_and_status():
-    status = TSPLPrinterStatusMessage.from_raw_response(0x04)
+    status = PrinterStatus.from_tspl_byte(0x04)
     job = PrintJob(
         job_type="qrcode",
         params={"data": "x", "ecc_level": "M"},
@@ -89,3 +90,67 @@ def test_get_session_rolls_back_on_error():
         from sqlmodel import select
 
         assert session.exec(select(PrintJob)).all() == []
+
+
+def test_zpl_status_round_trip():
+    from labeljetty.printer.zpl import parse_hs
+    from tests.conftest import ZPL_HS_REPLY
+
+    job = PrintJob(job_type="text", printer_status_on_finished=parse_hs(ZPL_HS_REPLY))
+    with get_session() as session:
+        session.add(job)
+        session.commit()
+        job_id = job.id
+    with get_session() as session:
+        stored = session.get(PrintJob, job_id).printer_status_on_finished
+    assert stored["language"] == "zpl"
+    assert stored["raw_status_byte"] is None
+    assert stored["label_length_dots"] == 1195
+
+
+# A row exactly as written before ZPL support (TSPLPrinterStatusMessage JSON).
+OLD_ROW_STATUS = (
+    '{"ready": false, "head_opened": false, "paper_jam": false, '
+    '"paper_empty": true, "ribbon_empty": false, "paused": false, '
+    '"printing": false, "other_error": false, "raw_status_byte": 4}'
+)
+
+
+def _insert_old_row() -> str:
+    import uuid as _uuid
+
+    from sqlalchemy import text
+
+    job_id = _uuid.uuid4()
+    with get_session() as session:
+        session.add(PrintJob(id=job_id, job_type="text", params={"text": "old"}))
+    with get_session() as session:
+        session.exec(
+            text("UPDATE printjob SET printer_status_on_finished = :s WHERE id = :i"),
+            params={"s": OLD_ROW_STATUS, "i": job_id.hex},
+        )
+    return str(job_id)
+
+
+def test_old_status_row_loads_and_validates():
+    from labeljetty.printer.status import PrinterStatus
+
+    job_id = _insert_old_row()
+    import uuid as _uuid
+
+    with get_session() as session:
+        stored = session.get(PrintJob, _uuid.UUID(job_id)).printer_status_on_finished
+    assert stored["raw_status_byte"] == 4
+    status = PrinterStatus(**stored)
+    assert status.paper_empty and status.language is None
+
+
+def test_old_status_row_served_by_api(client):
+    job_id = _insert_old_row()
+    resp = client.get(f"/api/jobs/{job_id}")
+    assert resp.status_code == 200
+    status = resp.json()["job"]["printer_status_on_finished"]
+    assert status["paper_empty"] is True and status["raw_status_byte"] == 4
+    assert status["language"] is None  # normalized: new fields present, empty
+    resp = client.get("/api/jobs")
+    assert resp.status_code == 200

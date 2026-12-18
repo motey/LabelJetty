@@ -8,7 +8,7 @@ from labeljetty.config import Config, get_config
 import uuid
 from pathlib import Path
 from pydantic import field_serializer, field_validator
-from labeljetty.printer import JobType, TSPLPrinterStatusMessage
+from labeljetty.printer import JobType, PrinterStatus
 
 config = get_config()
 # Database URL - configure as needed
@@ -39,7 +39,9 @@ class PrintJob(SQLModel, table=True):
     copies: int = 1
 
     error: Optional[str] = None
-    printer_status_on_finished: Optional[TSPLPrinterStatusMessage] = Field(
+    # Stored as JSON. Rows written before ZPL support carry only the TSPL-era
+    # fields; PrinterStatus keeps those and makes every newer field optional.
+    printer_status_on_finished: Optional[PrinterStatus] = Field(
         default=None,
         sa_column=Column(SqlJsonText),
     )
@@ -64,19 +66,30 @@ class PrintJob(SQLModel, table=True):
 
     @field_serializer("printer_status_on_finished")
     def serialize_printer_status(
-        self, value: Optional[TSPLPrinterStatusMessage]
+        self, value: Optional[PrinterStatus]
     ) -> Optional[Dict[str, Any]]:
-        """Convert TSPLPrinterStatusMessage to dict for database storage"""
-        return value.model_dump() if value is not None else None
+        """Convert PrinterStatus to dict for storage and API responses.
+
+        Rows loaded from SQLite bypass the validator and hold a plain dict
+        (possibly from before ZPL support); normalize it through the model so
+        the API always returns the same shape instead of failing."""
+        if value is None:
+            return None
+        if isinstance(value, dict):
+            try:
+                return PrinterStatus(**value).model_dump()
+            except Exception:
+                return dict(value)  # unknown shape: pass through, never 500
+        return value.model_dump()
 
     @field_validator("printer_status_on_finished", mode="before")
     @classmethod
     def validate_printer_status(cls, value: Dict[str, Any] | None):
-        """Convert dict to TSPLPrinterStatusMessage when loading from database"""
-        if value is None or isinstance(value, TSPLPrinterStatusMessage):
+        """Convert dict to PrinterStatus when loading from database"""
+        if value is None or isinstance(value, PrinterStatus):
             return value
         if isinstance(value, dict):
-            return TSPLPrinterStatusMessage(**value)
+            return PrinterStatus(**value)
         return value
 
 

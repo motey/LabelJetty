@@ -526,6 +526,7 @@ async def homebox_label_service(
         width_mm=config.DEFAULT_LABEL_WIDTH_MM,
         height_mm=config.DEFAULT_LABEL_HEIGHT_MM,
         dpi=config.DEFAULT_DPI,
+        monochrome=config.MONOCHROME_MODE,
     )
 
     if config.HOMEBOX_LABEL_SERVICE_AUTOPRINT:

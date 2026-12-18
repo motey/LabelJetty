@@ -129,3 +129,43 @@ def test_get_printer_connection_bad_format():
 def test_get_printer_connection_bad_bus_format():
     with pytest.raises(ValueError):
         make_config(PRINTER_USB="bus:1:wrong:4").get_printer_connection()
+
+
+# --------------------------------------------------------------------------- #
+#  Printer language / image settings
+# --------------------------------------------------------------------------- #
+def test_printer_language_defaults_to_tspl():
+    cfg = make_config()
+    assert cfg.PRINTER_LANGUAGE == "tspl"
+    assert cfg.ZPL_GRAPHIC_ENCODING == "rle"
+    assert cfg.MONOCHROME_MODE == "auto"
+
+
+def test_printer_language_from_env(monkeypatch):
+    monkeypatch.setenv("PRINTER_LANGUAGE", "zpl")
+    monkeypatch.setenv("ZPL_GRAPHIC_ENCODING", "hex")
+    cfg = Config(_env_file=None)
+    assert cfg.PRINTER_LANGUAGE == "zpl"
+    assert cfg.ZPL_GRAPHIC_ENCODING == "hex"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("PRINTER_LANGUAGE", "epl"), ("ZPL_GRAPHIC_ENCODING", "b64"), ("MONOCHROME_MODE", "x")],
+)
+def test_invalid_printer_settings_rejected(field, value):
+    with pytest.raises(Exception):
+        make_config(**{field: value})
+
+
+@pytest.mark.parametrize("language,encoder", [("tspl", "TSPLEncoder"), ("zpl", "ZPLEncoder")])
+def test_create_printer_uses_configured_language(language, encoder):
+    cfg = make_config(PRINTER_LANGUAGE=language, ZPL_GRAPHIC_ENCODING="z64",
+                      MONOCHROME_MODE="threshold")
+    printer = cfg.create_printer(None, label_width_mm=57)
+    assert type(printer.encoder).__name__ == encoder
+    assert printer.language == language
+    assert printer.monochrome == "threshold"
+    assert printer.width_mm == 57 and printer.height_mm == cfg.DEFAULT_LABEL_HEIGHT_MM
+    if language == "zpl":
+        assert printer.encoder.graphic_encoding == "z64"
