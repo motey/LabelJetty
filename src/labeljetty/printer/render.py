@@ -1,14 +1,16 @@
 """Headless label rendering.
 
 Renders any supported job type to a PIL image / PNG bytes **without** a printer
-connection, by driving the same ``TSPLPrinter.build_*`` methods the print path
-uses. This is the single source of truth for:
+connection, by driving the same ``LabelPrinter.build_*`` methods the print path
+uses (independent of the printer language). This is the single source of truth for:
 
   - the web UI label **preview**, and
   - the Homebox **push** endpoint (which must return an ``image/*`` to Homebox).
 
 Because it reuses the printer's build methods, a preview reflects what will
-actually be printed (same fonts, layout, auto-fit and 1-bit dithering).
+actually be printed (same fonts, layout, auto-fit and 1-bit conversion). Pass
+the same ``monochrome`` mode the worker uses (``MONOCHROME_MODE``). Barcodes
+match the print exactly for ZPL; TSPL prints them with native commands.
 """
 
 from __future__ import annotations
@@ -19,17 +21,18 @@ from typing import Any, Dict, Optional
 
 from PIL import Image
 
-from labeljetty.printer.tspl import JobType, TSPLPrinter
+from labeljetty.printer.label_printer import JobType, LabelPrinter
 
 
-def _printer(width_mm: int, height_mm: int, dpi: int) -> TSPLPrinter:
+def _printer(width_mm: int, height_mm: int, dpi: int, monochrome: str = "auto") -> LabelPrinter:
     """A connection-less printer instance usable only for rendering."""
-    return TSPLPrinter(
+    return LabelPrinter(
         connection=None,
         label_width_mm=width_mm,
         label_height_mm=height_mm,
         dpi=dpi,
         dry_run_mode=True,
+        monochrome=monochrome,
     )
 
 
@@ -41,14 +44,16 @@ def render_label_image(
     height_mm: int,
     dpi: int,
     input_file_path: Optional[Path] = None,
+    monochrome: str = "auto",
 ) -> Image.Image:
     """Render a job to a 1-bit, label-sized PIL image (exactly what would print).
 
-    The label geometry (``width_mm``/``height_mm``/``dpi``) is required — callers
-    resolve their own defaults — so this module stays free of any config import.
+    The label geometry (``width_mm``/``height_mm``/``dpi``) and ``monochrome``
+    mode are passed in — callers resolve their own defaults — so this module
+    stays free of any config import.
     """
     params = params or {}
-    printer = _printer(width_mm, height_mm, dpi)
+    printer = _printer(width_mm, height_mm, dpi, monochrome)
     rotate = params.get("rotate", 0)
 
     if job_type == "png":
@@ -120,6 +125,7 @@ def render_label_png_bytes(
     height_mm: int,
     dpi: int,
     input_file_path: Optional[Path] = None,
+    monochrome: str = "auto",
 ) -> bytes:
     """Render a job and return PNG-encoded bytes (for HTTP responses)."""
     img = render_label_image(
@@ -129,6 +135,7 @@ def render_label_png_bytes(
         height_mm=height_mm,
         dpi=dpi,
         input_file_path=input_file_path,
+        monochrome=monochrome,
     )
     buf = io.BytesIO()
     # Convert 1-bit → for broad browser compatibility keep as PNG (mode "1" is fine).

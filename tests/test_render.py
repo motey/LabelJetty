@@ -57,10 +57,17 @@ def test_png_bytes_are_valid_png(job_type, params):
     assert _open(data).size == (EXPECTED_W, EXPECTED_H)
 
 
-def test_unsupported_barcode_falls_back_to_code128():
-    # An unknown TSPL barcode type must not raise — it falls back to Code 128.
-    img = render_label_image("barcode", {"data": "X1", "barcode_type": "NOPE"}, **GEOM)
-    assert img.size == (EXPECTED_W, EXPECTED_H)
+@pytest.mark.parametrize("barcode_type", ["NOPE", "93", "UPCE"])
+def test_barcode_type_without_image_mapping_raises(barcode_type):
+    # No silent fallback to Code 128: with ZPL that would print a different
+    # symbology than requested. "93" and "UPCE" only exist natively in TSPL.
+    with pytest.raises(ValueError, match="cannot be rendered as an image"):
+        render_label_image("barcode", {"data": "123456", "barcode_type": barcode_type}, **GEOM)
+
+
+def test_barcode_with_invalid_data_raises():
+    with pytest.raises(ValueError, match="Invalid data"):
+        render_label_image("barcode", {"data": "12ab", "barcode_type": "EAN13"}, **GEOM)
 
 
 def test_unknown_job_type_raises():
