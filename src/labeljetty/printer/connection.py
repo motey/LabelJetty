@@ -2,21 +2,43 @@ import traceback
 import usb.core
 import usb.util
 import time
-from typing import Optional, List, Union, cast, Self
+from typing import Callable, Optional, List, Union, cast, Self
 from usb.core import Device, Endpoint, Configuration, Interface, USBError
 import glob
 import os
 
 
-# Curated allowlist of USB vendor IDs known to speak TSPL, used by auto-discovery
-# when PRINTER_USB is unset. The value is a human-readable label for log output.
-# This list is meant to GROW from verified user reports — add an entry here when a
-# new TSPL printer is confirmed (see docs/hardware.md). Unknown printers are still
-# picked up by the USB printer-class heuristic (see ``discover``), so this list is
-# a precision aid, not the only path to detection.
-KNOWN_TSPL_VENDORS: dict[int, str] = {
+# Curated allowlist of USB vendor IDs of verified label printers, used by
+# auto-discovery when PRINTER_USB is unset. The value is a human-readable label
+# for log output. This list is meant to GROW from verified user reports — add an
+# entry here when a new printer is confirmed (see docs/hardware.md). Unknown
+# printers are still picked up by the USB printer-class heuristic (see
+# ``discover``), so this list is a precision aid, not the only path to detection.
+# The vendor id says nothing about the printer language: the 420B speaks TSPL or
+# ZPL depending on its firmware mode, which is why PRINTER_LANGUAGE is a setting.
+KNOWN_PRINTER_VENDORS: dict[int, str] = {
     0x2D37: "Poskey / Vretti-class (e.g. 420B)",  # verified reference hardware
 }
+# Backwards-compatible name.
+KNOWN_TSPL_VENDORS = KNOWN_PRINTER_VENDORS
+
+# USB writes are split into blocks of this size, each with its own timeout, so a
+# large bitmap job is never one huge transfer that times out as a whole.
+DEFAULT_WRITE_CHUNK_SIZE = 16 * 1024
+# Per-block write timeout. Generous: the printer may hold off (NAK) while its
+# receive buffer drains during printing.
+DEFAULT_WRITE_TIMEOUT_MS = 10_000
+
+# errno for a USB timeout (ETIMEDOUT) as reported by pyusb/libusb on Linux.
+_ETIMEDOUT = 110
+
+
+class PrinterWriteError(IOError):
+    """A job could only be sent partially (or not at all) to the printer.
+
+    Raised instead of re-sending: once some bytes have reached the printer, a
+    second copy of the job would print twice or corrupt the label. The message
+    says how many bytes went out."""
 
 # USB interface class for printers (USB-IF base class 7). Devices advertising it
 # are treated as discovery candidates even if their vendor id is not in the
@@ -65,11 +87,13 @@ def _find(**kwargs):
     return usb.core.find(backend=_fresh_backend(), **kwargs)
 
 
-class TSPLPrinterConnectionUSB:
-    """
-    Automatically detects a TSPL printer by probing USB devices and sending
-    a harmless TSPL query command (~!T). Maintains connection and allows
-    sending TSPL commands via .send().
+class PrinterConnectionUSB:
+    """USB transport to a label printer, independent of the printer language.
+
+    Finds the device (``by_*`` selectors or ``autodetect``), claims it with
+    ``connect``, and moves bytes with ``send`` / ``receive`` / ``query_until``.
+    What the bytes mean (TSPL or ZPL) is the encoder's business, not this
+    class's.
     """
 
     # ----------------------------------
@@ -94,7 +118,7 @@ class TSPLPrinterConnectionUSB:
             if value:
                 parts.append(value)
         label = " ".join(parts).strip()
-        known = KNOWN_TSPL_VENDORS.get(dev.idVendor)
+        known = KNOWN_PRINTER_VENDORS.get(dev.idVendor)
         if label and known:
             return f"{label} — {known}"
         return label or known or "unknown device"
@@ -116,16 +140,16 @@ class TSPLPrinterConnectionUSB:
 
     @classmethod
     def _matches(cls, dev: Device) -> bool:
-        """Discovery predicate: known TSPL vendor OR generic USB printer class."""
-        if dev.idVendor in KNOWN_TSPL_VENDORS:
+        """Discovery predicate: known printer vendor OR generic USB printer class."""
+        if dev.idVendor in KNOWN_PRINTER_VENDORS:
             return True
         return cls._is_printer_class(dev)
 
     @classmethod
     def discover(cls) -> List[Device]:
-        """Passively enumerate USB devices that look like TSPL printers.
+        """Passively enumerate USB devices that look like label printers.
 
-        A device is a candidate when its vendor id is in ``KNOWN_TSPL_VENDORS`` or
+        A device is a candidate when its vendor id is in ``KNOWN_PRINTER_VENDORS`` or
         it exposes the USB printer interface class (7). This is pure descriptor
         enumeration — nothing is claimed, no kernel driver is detached, nothing is
         written to the device — so it is safe to run unattended (e.g. on every job
@@ -211,13 +235,13 @@ class TSPLPrinterConnectionUSB:
             "manufacturer": _string("iManufacturer"),
             "product": _string("iProduct"),
             "description": self.describe(dev),
-            "known_vendor": KNOWN_TSPL_VENDORS.get(dev.idVendor),
+            "known_vendor": KNOWN_PRINTER_VENDORS.get(dev.idVendor),
         }
 
     @classmethod
     def list_usb_devices(cls) -> List[dict]:
         """Enumerate *all* connected USB devices for the settings picker, flagging
-        the ones that look like a TSPL printer (``is_candidate``). Pure descriptor
+        the ones that look like a label printer (``is_candidate``). Pure descriptor
         reads — nothing is claimed. Never raises: returns ``[]`` if libusb is
         unavailable. Candidates are listed first; duplicate ``vid:pid`` selectors
         are collapsed (the selector can't distinguish two identical models anyway).
@@ -395,11 +419,15 @@ class TSPLPrinterConnectionUSB:
         self,
         usb_device: Device,
         retry_interval: float = 1.0,
+        write_chunk_size: int = DEFAULT_WRITE_CHUNK_SIZE,
+        write_timeout_ms: int = DEFAULT_WRITE_TIMEOUT_MS,
     ) -> None:
         self.dev: Device = usb_device
         self.ep_out: Optional[Endpoint] = None
         self.ep_in: Optional[Endpoint] = None
         self.retry_interval: float = retry_interval
+        self.write_chunk_size: int = max(1, int(write_chunk_size))
+        self.write_timeout_ms: int = max(1, int(write_timeout_ms))
 
     # ---------------------------------------------------------
     #  Connect: claim the (already-discovered) device + endpoints
@@ -506,8 +534,10 @@ class TSPLPrinterConnectionUSB:
     def _to_wire(cmd: str | bytes, raw: bool) -> bytes:
         """Encode a command for the USB OUT endpoint.
 
-        ``raw=True`` sends the bytes exactly as given — required for real-time
-        TSPL commands (e.g. ``<ESC>!?``) which must NOT be newline-terminated.
+        ``raw=True`` sends the bytes exactly as given. Use it for real-time
+        commands (TSPL ``<ESC>!?``, ZPL ``~HS``) and for whole encoded jobs:
+        the non-raw path strips newlines at both ends, which would corrupt
+        binary bitmap data that happens to start or end with 0x0A.
         """
         if raw:
             return cmd if isinstance(cmd, bytes) else cmd.encode("ascii")
@@ -516,21 +546,56 @@ class TSPLPrinterConnectionUSB:
         return cmd.strip(b"\n") + b"\n"
 
     # ---------------------------------------------------------
-    #  Send a TSPL command (auto reconnect if needed)
+    #  Send bytes (blockwise, checked, never blindly re-sent)
     # ---------------------------------------------------------
-    def send(self, cmd: str | bytes, raw: bool = False) -> None:
+    def send(self, cmd: str | bytes, raw: bool = False) -> int:
+        """Send one command or a whole job; returns the number of bytes written.
+
+        See :meth:`_write_all` for the error policy."""
+        return self._write_all(self._to_wire(cmd, raw))
+
+    def _write_all(self, data: bytes) -> int:
+        """Write ``data`` in blocks of ``write_chunk_size`` bytes.
+
+        Every block gets ``write_timeout_ms`` and the byte count pyusb reports is
+        checked; a short write continues with the rest instead of losing it.
+
+        Error policy (a job must never print twice or half):
+          - The device went away before *anything* was written (an error that
+            is not a timeout, on the first block): reconnect once and start
+            over. Nothing reached the printer yet, so this cannot duplicate.
+          - A timeout, or any error after the first bytes went out: raise
+            :class:`PrinterWriteError`. A timeout can hide a partial transfer
+            (pyusb drops libusb's transferred count), so re-sending could
+            duplicate bytes.
+        """
         if self.ep_out is None:
             self.connect()
 
-        data = self._to_wire(cmd, raw)
-
-        try:
-            self.ep_out.write(data)
-
-        except usb.core.USBError:
-            print("USB write failed — reconnecting...")
-            self.connect()
-            self.ep_out.write(data)
+        total = len(data)
+        sent = 0
+        reconnected = False
+        while sent < total:
+            block = data[sent : sent + self.write_chunk_size]
+            try:
+                written = self.ep_out.write(block, timeout=self.write_timeout_ms)
+            except usb.core.USBError as e:
+                timed_out = getattr(e, "errno", None) == _ETIMEDOUT
+                if sent == 0 and not reconnected and not timed_out:
+                    print(f"USB write failed before any data was sent ({e}) — reconnecting...")
+                    reconnected = True
+                    self.connect()
+                    continue
+                raise PrinterWriteError(
+                    f"USB write failed after {sent} of {total} bytes: {e}. The job "
+                    "was not re-sent, to avoid a duplicate or corrupted label."
+                ) from e
+            if not written or written < 0:
+                raise PrinterWriteError(
+                    f"USB write stalled after {sent} of {total} bytes (0 bytes accepted)."
+                )
+            sent += int(written)
+        return sent
 
     # ---------------------------------------------------------
     #  Send multiple commands
@@ -543,7 +608,7 @@ class TSPLPrinterConnectionUSB:
 
     def receive(self, timeout: int = 1000, max_length: int = 1024) -> Optional[bytes]:
         """
-        Read data from the TSPL printer via USB IN endpoint.
+        Read data from the printer via the USB IN endpoint.
 
         Args:
             timeout: Timeout in milliseconds (default: 1000ms)
@@ -567,7 +632,7 @@ class TSPLPrinterConnectionUSB:
 
         except usb.core.USBError as e:
             # Timeout or no data available
-            if e.errno == 110:  # Timeout
+            if e.errno == _ETIMEDOUT:  # Timeout
                 return None
 
             # Connection lost - attempt reconnect
@@ -587,7 +652,7 @@ class TSPLPrinterConnectionUSB:
         self, timeout: int = 1000, max_length: int = 1024, encoding: str = "ascii"
     ) -> Optional[str]:
         """
-        Read data from the TSPL printer and decode as string.
+        Read data from the printer and decode as string.
 
         Args:
             timeout: Timeout in milliseconds (default: 1000ms)
@@ -615,24 +680,71 @@ class TSPLPrinterConnectionUSB:
         time.sleep(0.1)  # Brief delay for printer to process
         return self.receive(timeout=timeout, max_length=max_length)
 
+    def drain(self, timeout: int = 30, max_reads: int = 32) -> bytes:
+        """Read and discard whatever is waiting on the IN endpoint.
+
+        Stale bytes (a late reply to an earlier query) would otherwise be parsed
+        as the answer to the next one. Returns what was discarded."""
+        if self.ep_out is None or self.ep_in is None:
+            self.connect()
+        dropped = b""
+        for _ in range(max_reads):
+            chunk = self.receive(timeout=timeout)
+            if not chunk:
+                break
+            dropped += chunk
+        return dropped
+
+    def query_until(
+        self,
+        cmd: str | bytes,
+        is_complete: Callable[[bytes], bool],
+        timeout_s: float = 1.0,
+        raw: bool = True,
+        read_timeout: int = 200,
+        max_length: int = 1024,
+    ) -> bytes:
+        """Send ``cmd`` and collect the reply until ``is_complete(reply)`` is
+        true or ``timeout_s`` (total, not per read) has passed.
+
+        Drains stale input first. Replies spread over several USB packets are
+        concatenated. Returns whatever arrived, possibly ``b""``; deciding
+        whether a partial reply is usable is up to the caller's parser."""
+        self.drain()
+        self.send(cmd, raw=raw)
+        deadline = time.monotonic() + timeout_s
+        reply = b""
+        while True:
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                break
+            chunk = self.receive(
+                timeout=max(1, min(read_timeout, remaining_ms)), max_length=max_length
+            )
+            if chunk:
+                reply += chunk
+                if is_complete(reply):
+                    break
+        return reply
+
     def query_string(
         self, cmd: str, timeout: int = 1000, max_length: int = 1024
     ) -> Optional[str]:
         """
-        Send a TSPL query command and wait for response.
+        Send a query command and wait for the response.
 
         Args:
-            cmd: TSPL command to send
+            cmd: Command to send
             timeout: Timeout in milliseconds to wait for response
             max_length: Maximum response length
 
         Returns:
             str: Response from printer, or None if no response
-
-        Example:
-            >>> printer.query("~!T")  # Query printer status
-            >>> printer.query("? DENSITY")  # Query density setting
         """
         self.send(cmd)
         time.sleep(0.1)  # Brief delay for printer to process
         return self.receive_string(timeout=timeout, max_length=max_length)
+
+
+# Backwards-compatible name (the transport was TSPL-only in name only).
+TSPLPrinterConnectionUSB = PrinterConnectionUSB
