@@ -31,6 +31,7 @@ from labeljetty.web.auth import require_access
 from labeljetty.config import Config, get_config
 from labeljetty.core.logging import get_logger
 from sqlmodel import select
+from starlette.concurrency import run_in_threadpool
 
 config = get_config()
 log = get_logger()
@@ -148,6 +149,25 @@ def _store_upload(upload: UploadFile, suffix: str) -> str:
     return _store_bytes(upload.file.read(), suffix)
 
 
+def _require_printable(job_type: JobType, params: dict) -> None:
+    """Reject barcodes the configured printer language cannot print, now
+    instead of as a failed job: ZPL prints barcodes as images, and not every
+    TSPL barcode type has an image mapping."""
+    if job_type != "barcode" or config.PRINTER_LANGUAGE == "tspl":
+        return
+    from labeljetty.printer.label_printer import LabelPrinter
+
+    try:
+        LabelPrinter._barcode_modules(
+            params.get("data", ""), params.get("barcode_type", "128")
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"{e} (printer language {config.PRINTER_LANGUAGE.upper()})",
+        )
+
+
 def _enqueue(
     job_type: JobType,
     *,
@@ -157,6 +177,7 @@ def _enqueue(
 ) -> PrintJob:
     """Create + persist a print job; the worker picks it up from the DB."""
     _require_worker_running()
+    _require_printable(job_type, params or {})
     job = PrintJob(
         job_type=job_type,
         params=params or {},
@@ -398,7 +419,9 @@ class PrinterStatusResponse(BaseModel):
         "not queried; `status` is the last reading, taken at `cached_at`.",
     )
     cached_at: Optional[datetime] = Field(
-        default=None, description="When the cached `status` was read (only when busy)."
+        default=None,
+        description="When the cached `status` was read; set only when the device "
+        "was not queried (busy, or held by another status read).",
     )
     language: str = Field(
         default="tspl", description="Configured printer language (PRINTER_LANGUAGE)."
@@ -481,7 +504,7 @@ class PrinterInfoResponse(BaseModel):
 
 
 @fast_api_router.get("/printer/info", tags=["Status"])
-async def printer_info(
+def printer_info(  # sync: descriptor reads are blocking USB I/O
     access: Annotated[bool, Depends(require_access)],
 ) -> PrinterInfoResponse:
     """USB facts about the selected printer. Resolves the device (running
@@ -543,13 +566,16 @@ async def homebox_label_service(
         "ecc_level": "M",
     }
 
-    png = render_label_png_bytes(
+    # Rendering is CPU work: keep it off the event loop.
+    png = await run_in_threadpool(
+        render_label_png_bytes,
         "qrcode",
         params,
         width_mm=config.DEFAULT_LABEL_WIDTH_MM,
         height_mm=config.DEFAULT_LABEL_HEIGHT_MM,
         dpi=config.DEFAULT_DPI,
         monochrome=config.MONOCHROME_MODE,
+        language=config.PRINTER_LANGUAGE,
     )
 
     if config.HOMEBOX_LABEL_SERVICE_AUTOPRINT:

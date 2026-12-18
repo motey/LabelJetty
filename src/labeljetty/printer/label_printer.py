@@ -1106,6 +1106,13 @@ class LabelPrinter:
                 f"Barcode type {barcode_type!r} cannot be rendered as an image "
                 f"(supported: {supported})."
             )
+        if key == "128M" and "!" in str(data):
+            # TSPL's manual code-set syntax (e.g. "!104"); as an image it would
+            # be encoded as literal text, a valid but wrong barcode.
+            raise ValueError(
+                "Barcode type '128M' with manual code-set switches ('!...') is "
+                "TSPL only; use '128' (automatic code sets) instead."
+            )
         try:
             obj = _barcode.get_barcode_class(name)(str(data), writer=None)
             modules = "".join(obj.build())
@@ -1123,6 +1130,7 @@ class LabelPrinter:
         text: Optional[str] = None,
         readable: bool = True,
         font_path: str = DEFAULT_FONT_PATH,
+        approximate: bool = False,
     ) -> Image.Image:
         """Render a barcode to a full label image (no print).
 
@@ -1137,8 +1145,16 @@ class LabelPrinter:
         Raises ``ValueError`` for barcode types without an image mapping
         (see ``_BARCODE_TYPE_MAP``), for data the symbology rejects, and when
         the barcode does not fit the label width even at 1 dot per module.
+        ``approximate=True`` (preview of a TSPL job, which the printer draws
+        natively) instead falls back to Code 128 for types or data that have
+        no image mapping.
         """
-        modules, human_text = self._barcode_modules(data, barcode_type)
+        try:
+            modules, human_text = self._barcode_modules(data, barcode_type)
+        except ValueError:
+            if not approximate:
+                raise
+            modules, human_text = self._barcode_modules(data, "128")
 
         canvas = Image.new("1", (self.width_px, self.height_px), 1)
         draw = ImageDraw.Draw(canvas)

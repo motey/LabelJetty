@@ -90,7 +90,9 @@ instance.
 | Barcodes | native `BARCODE` command | the preview image, via `^GFA` |
 | Status | `<ESC>!?` → one byte | `~HS` → three framed strings |
 
-Each job goes out as one raw write. Status is a language-neutral `PrinterStatus` (same flags for
+Each job goes out as one raw write. ZPL II caps one `^GF` field at 99999 bytes, so labels
+taller than about 125 mm (at 4" width) are split into horizontal bands, one `^FO0,y^GFA` field
+each, stacked without gaps in the same format. Status is a language-neutral `PrinterStatus` (same flags for
 both; `raw_status_byte` only for TSPL). Usable as a standalone Python library:
 `from labeljetty.printer import LabelPrinter` (`TSPLPrinter` remains as an alias). A `dry_run`
 mode prints the generated job to stdout instead of sending it to the device, for development
@@ -110,9 +112,12 @@ final printer status and any error. Old jobs and their files are cleaned up afte
 
 The worker and the web process (status polling, the language check) are separate processes
 that both open the USB device. A file lock next to the database (`core/device_lock.py`)
-serialises them: the worker holds it for a whole job, while the status poll only tries it and,
-if a job is printing, shows the status the worker cached after its last job
-(`PrinterStatusCache`) instead of touching the device. The worker reloads the configuration
+serialises them. The worker holds it for a whole job, together with a second lock, the job
+marker, that only the worker takes. The status poll checks the marker first: while a job is
+printing it shows the status the worker cached after its last job (`PrinterStatusCache`)
+instead of touching the device. Otherwise it waits up to 3 s for the device lock, so two
+browser tabs polling at once wait for each other instead of one of them claiming "printing".
+The USB descriptors shown on the status card are read under the same lock. The worker reloads the configuration
 for every job, so `PRINTER_LANGUAGE` and the label defaults apply without a restart.
 
 Device actions with side effects (resetting the printer, switching its language) are not
@@ -159,8 +164,11 @@ the same code, so it shows what will print.
   it, with configurable margin and quiet zone) - also zero system deps.
 - **Barcodes**: `python-barcode` supplies the module pattern (Code128, EAN, UPC, Code39,
   ITF); LabelJetty draws it with a whole number of dots per module and a quiet zone, since a
-  non-integer scale makes equal bars unequal. Types without a mapping (Code 93, UPC-E) raise
-  an error instead of silently becoming Code 128; TSPL can still print them natively.
+  non-integer scale makes equal bars unequal. In ZPL, types without a mapping (Code 93,
+  UPC-E) and invalid data are rejected when the job is queued (`422`), instead of silently
+  becoming Code 128; so is `128M` with TSPL's manual code-set syntax (`!104…`). TSPL prints
+  barcodes natively, so there the preview stays an approximation and falls back to Code 128
+  for these types.
 - **Text & markdown** auto-fit to the label by default (see
   [auto-fit](advanced-usage.md#text-rendering--auto-fit)); markdown keeps `#`/`##` headings
   proportionally larger.

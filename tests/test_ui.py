@@ -278,3 +278,24 @@ def test_homebox_setup_page(client):
     assert resp.status_code == 200
     assert "curl" in resp.text
     assert "printer.local:8888" in resp.text
+
+
+def test_ui_print_barcode_zpl_unsupported_type_shows_error(client, worker_running, monkeypatch):
+    from labeljetty.config import get_config
+
+    monkeypatch.setattr(get_config(), "PRINTER_LANGUAGE", "zpl")
+    resp = client.post(
+        "/ui/print", data={"job_type": "barcode", "data": "123456", "barcode_type": "UPCE"}
+    )
+    assert resp.status_code == 200
+    assert "cannot be rendered as an image" in resp.text
+    assert resp.headers.get("HX-Trigger") is None
+
+
+def test_ui_preview_barcode_follows_printer_language(client, monkeypatch):
+    from labeljetty.config import get_config
+
+    form = {"job_type": "barcode", "data": "123456", "barcode_type": "UPCE"}
+    assert "<img" in client.post("/ui/preview", data=form).text  # TSPL: approximation
+    monkeypatch.setattr(get_config(), "PRINTER_LANGUAGE", "zpl")
+    assert "cannot be rendered as an image" in client.post("/ui/preview", data=form).text

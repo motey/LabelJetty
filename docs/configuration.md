@@ -172,3 +172,5 @@ does answer the `~HS` host-status query, so status works there.
 While a job is printing, the status card and `/api/printer/status` do not query the
 printer (that would collide with the job on the USB device). They show the last status the
 print worker recorded instead, marked as *printing* (`busy: true`, `cached_at` in the API).
+Two status reads at the same time (two open browser tabs, the API) simply wait for each
+other.

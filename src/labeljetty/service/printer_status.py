@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 from labeljetty.config import Config
 from labeljetty.core.db import load_printer_status, save_printer_status
-from labeljetty.core.device_lock import printer_device_lock
+from labeljetty.core.device_lock import job_in_progress, printer_device_lock
 from labeljetty.core.logging import get_logger
 from labeljetty.printer.actions import LanguageCheckResult, check_printer_language
 from labeljetty.printer.status import PrinterStatus
@@ -23,6 +23,14 @@ log = get_logger()
 
 # How long the language check waits for a running job before giving up.
 LANGUAGE_CHECK_LOCK_WAIT_S = 5.0
+# How long a status probe waits for another probe (a second browser tab, the
+# API, the language check) to release the device. A ZPL status read takes up
+# to ~1.5 s when the printer sends only part of its ~HS reply.
+PROBE_LOCK_WAIT_S = 3.0
+
+# Last USB facts per selector, shown while a job holds the device. Reading them
+# fetches string descriptors from the printer, so it happens under the lock.
+_last_info: dict = {}
 
 
 class PrinterProbe(BaseModel):
@@ -37,52 +45,81 @@ class PrinterProbe(BaseModel):
     cached_at: Optional[datetime] = None
     language: str
     error: Optional[str] = None
+    #: USB facts (``connection.info()``) if asked for; while busy the last
+    #: ones read, if any.
+    info: Optional[dict] = None
 
 
-def probe_printer_status(config: Config, connection=None) -> PrinterProbe:
+def probe_printer_status(config: Config, connection=None, with_info: bool = False) -> PrinterProbe:
     """Read the live status, or the cached one while a job is printing.
 
-    ``connection`` may be a connection already resolved by the caller (the UI
-    reads USB descriptors from it first); it is opened here and always
-    released again.
+    ``connection`` may be a connection already resolved by the caller; it is
+    opened here and always released again. ``with_info`` also reads the USB
+    facts for the status card - under the lock, like every other device access.
     """
     language = config.PRINTER_LANGUAGE
-    with printer_device_lock(timeout_s=0) as acquired:
-        if not acquired:
-            cached = load_printer_status()
-            status = None
-            if cached is not None and cached.status is not None:
-                status = PrinterStatus(**cached.status)
-            return PrinterProbe(
-                reachable=True,
-                busy=True,
-                supported=status is not None,
-                status=status,
-                cached_at=cached.updated_at if cached else None,
-                language=language,
-            )
+    con = connection
+    if job_in_progress():
+        return _cached_probe(config, con)
 
-        con = connection
+    with printer_device_lock(timeout_s=PROBE_LOCK_WAIT_S) as acquired:
+        if not acquired:
+            # Held longer than any probe takes: a job that started meanwhile,
+            # or something stuck on the device. Either way: don't touch it.
+            return _cached_probe(config, con)
+
+        info = None
         try:
             if con is None:
                 con = config.get_printer_connection()
+            if with_info:
+                # Descriptors need no claim, so they show even if the status
+                # query below fails.
+                info = con.info()
+                _last_info[config.PRINTER_USB] = info
             # Fail fast (max_retries=1): report the device as unreachable
             # rather than looping.
             con.connect(max_retries=1)
             printer = config.create_printer(con)
             status = printer.get_status()
-            save_printer_status(status, language)
-            return PrinterProbe(
-                reachable=True,
-                supported=status is not None,
-                status=status,
-                language=language,
-            )
         except Exception as e:
-            return PrinterProbe(reachable=False, error=str(e), language=language)
+            return PrinterProbe(reachable=False, error=str(e), language=language, info=info)
         finally:
             if con is not None:
                 con.disconnect()
+
+    try:
+        save_printer_status(status, language)
+    except Exception as e:  # a busy database must not hide a good reading
+        log.warning(f"Could not cache the printer status: {e}")
+    return PrinterProbe(
+        reachable=True,
+        supported=status is not None,
+        status=status,
+        language=language,
+        info=info,
+    )
+
+
+def _cached_probe(config: Config, connection) -> PrinterProbe:
+    """The status the worker cached, without touching the device."""
+    status = None
+    cached = None
+    try:
+        cached = load_printer_status()
+        if cached is not None and cached.status is not None:
+            status = PrinterStatus(**cached.status)
+    except Exception as e:
+        log.warning(f"Could not load the cached printer status: {e}")
+    return PrinterProbe(
+        reachable=True,
+        busy=job_in_progress(),
+        supported=status is not None,
+        status=status,
+        cached_at=cached.updated_at if cached else None,
+        language=config.PRINTER_LANGUAGE,
+        info=_last_info.get(config.PRINTER_USB),
+    )
 
 
 class PrinterBusyError(RuntimeError):

@@ -21,6 +21,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 from sqlmodel import select
+from starlette.concurrency import run_in_threadpool
 
 from labeljetty.web.auth import require_access, current_principal, verify_password
 from labeljetty.web.password import hash_password
@@ -246,7 +247,9 @@ async def ui_preview(
                 tmp.write(await file.read())
                 tmp_path = Path(tmp.name)
 
-        png = render_label_png_bytes(
+        # Rendering is CPU work: keep it off the event loop.
+        png = await run_in_threadpool(
+            render_label_png_bytes,
             job_type,
             params,
             width_mm=w,
@@ -254,6 +257,7 @@ async def ui_preview(
             dpi=d,
             input_file_path=tmp_path,
             monochrome=config.MONOCHROME_MODE,
+            language=config.PRINTER_LANGUAGE,
         )
     except Exception as e:  # render errors → show inline, don't 500 the page
         log.warning(f"Preview render failed: {e}")
@@ -448,7 +452,7 @@ def ui_homebox_preview(
     try:
         data = render_label_png_bytes(
             job_type, params, width_mm=w, height_mm=h, dpi=d, input_file_path=tmp_path,
-            monochrome=config.MONOCHROME_MODE,
+            monochrome=config.MONOCHROME_MODE, language=config.PRINTER_LANGUAGE,
         )
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -573,15 +577,13 @@ def ui_status(
 
     worker = PrintServiceManager.get_worker_status()
 
-    printer_info = None
     try:
-        con = config.get_printer_connection()
-        # USB facts don't need the device claimed, so gather them first — they
-        # stay available even if the status query below fails.
-        printer_info = con.info()
-        probe = probe_printer_status(config, connection=con)
+        # USB facts are read under the device lock too: they are descriptor
+        # requests to the printer, so they must not run while a job prints.
+        probe = probe_printer_status(config, with_info=True)
     except Exception as e:
         probe = PrinterProbe(reachable=False, error=str(e), language=config.PRINTER_LANGUAGE)
+    printer_info = probe.info
 
     return templates.TemplateResponse(
         "_status.html",

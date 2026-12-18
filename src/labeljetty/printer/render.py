@@ -24,7 +24,9 @@ from PIL import Image
 from labeljetty.printer.label_printer import JobType, LabelPrinter
 
 
-def _printer(width_mm: int, height_mm: int, dpi: int, monochrome: str = "auto") -> LabelPrinter:
+def _printer(
+    width_mm: int, height_mm: int, dpi: int, monochrome: str = "auto", language: str = "tspl"
+) -> LabelPrinter:
     """A connection-less printer instance usable only for rendering."""
     return LabelPrinter(
         connection=None,
@@ -32,6 +34,7 @@ def _printer(width_mm: int, height_mm: int, dpi: int, monochrome: str = "auto") 
         label_height_mm=height_mm,
         dpi=dpi,
         dry_run_mode=True,
+        language=language,
         monochrome=monochrome,
     )
 
@@ -45,15 +48,19 @@ def render_label_image(
     dpi: int,
     input_file_path: Optional[Path] = None,
     monochrome: str = "auto",
+    language: str = "tspl",
 ) -> Image.Image:
     """Render a job to a 1-bit, label-sized PIL image (exactly what would print).
 
     The label geometry (``width_mm``/``height_mm``/``dpi``) and ``monochrome``
     mode are passed in — callers resolve their own defaults — so this module
-    stays free of any config import.
+    stays free of any config import. ``language`` matters for barcodes only:
+    ZPL prints the barcode image shown here, TSPL draws barcodes natively, so
+    its preview is an approximation (Code 128 for types without an image
+    mapping, as before).
     """
     params = params or {}
-    printer = _printer(width_mm, height_mm, dpi, monochrome)
+    printer = _printer(width_mm, height_mm, dpi, monochrome, language)
     rotate = params.get("rotate", 0)
 
     if job_type == "png":
@@ -91,6 +98,7 @@ def render_label_image(
             params.get("data", ""),
             barcode_type=params.get("barcode_type", "128"),
             text=params.get("text"),
+            approximate=printer.encoder.native_barcodes,
         )
     elif job_type == "qrcode":
         # Jobs stored before these options existed lack the keys: the defaults
@@ -126,6 +134,7 @@ def render_label_png_bytes(
     dpi: int,
     input_file_path: Optional[Path] = None,
     monochrome: str = "auto",
+    language: str = "tspl",
 ) -> bytes:
     """Render a job and return PNG-encoded bytes (for HTTP responses)."""
     img = render_label_image(
@@ -136,6 +145,7 @@ def render_label_png_bytes(
         dpi=dpi,
         input_file_path=input_file_path,
         monochrome=monochrome,
+        language=language,
     )
     buf = io.BytesIO()
     # Convert 1-bit → for broad browser compatibility keep as PNG (mode "1" is fine).

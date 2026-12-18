@@ -11,7 +11,7 @@ how it all fits together. This page tracks what's planned next.
 
 - **ZPL support** - set `PRINTER_LANGUAGE=zpl` for printers in ZPL mode (the reference 420B
   can be switched into it, and then ignores TSPL). Labels go out as one compressed `^GFA`
-  bitmap, barcodes print exactly as previewed, status comes from `~HS`, and a *Check printer
+  bitmap (in bands on labels taller than ~125 mm), barcodes print exactly as previewed, status comes from `~HS`, and a *Check printer
   language* button asks the printer which language it speaks. Along with it: chunked, checked
   USB writes that never re-send half a job, sharper black-and-white images and barcodes, and
   status polling that no longer collides with a running print. See
@@ -67,6 +67,10 @@ On my printer any images are very dark. Lets have a gamme slider for image print
   where printer-rendered bars are preferred over the image path.
 - **Media settings** (`^MN`, `^MT`, darkness) for printers whose stored defaults are wrong
   after a factory reset.
+- **Recovery after an interrupted job**: if a USB write fails halfway, the printer may still
+  hold the unfinished job (a TSPL `BITMAP` waiting for its remaining bytes would swallow the
+  start of the next job). The job is reported as failed and never re-sent, but nothing resets
+  the printer's parser yet.
 
 ## Possible / under consideration
 

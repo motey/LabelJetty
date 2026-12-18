@@ -11,10 +11,24 @@ import threading
 import pytest
 
 from labeljetty.core.db import PrintJob, get_session, load_printer_status
-from labeljetty.core.device_lock import printer_device_lock
+from contextlib import contextmanager
+
+from labeljetty.core.device_lock import (
+    job_in_progress,
+    print_job_marker,
+    printer_device_lock,
+)
 from labeljetty.service.worker import PrintService
 from labeljetty.printer.zpl import ZPL_IDENTIFY_QUERY
 from tests.conftest import ZPL_HI_REPLY, ZPL_HS_REPLY
+
+
+@contextmanager
+def worker_printing():
+    """What the worker holds while it prints: job marker + device lock."""
+    with print_job_marker(), printer_device_lock(timeout_s=0) as held:
+        assert held
+        yield
 
 
 @pytest.fixture
@@ -64,8 +78,7 @@ def test_status_while_printing_uses_cache_and_skips_device(client, patch_printer
     assert load_printer_status() is not None
     con.wire.clear()
 
-    with printer_device_lock(timeout_s=0) as held:  # the worker printing
-        assert held
+    with worker_printing():
         body = client.get("/api/printer/status").json()
         html = client.get("/ui/status").text
 
@@ -77,10 +90,79 @@ def test_status_while_printing_uses_cache_and_skips_device(client, patch_printer
 
 
 def test_status_while_printing_without_cache(client, patch_printer_connection):
-    with printer_device_lock(timeout_s=0):
+    with worker_printing():
         body = client.get("/api/printer/status").json()
     assert body["busy"] is True and body["status"] is None
     assert body["status_supported"] is False
+
+
+def test_job_marker_is_what_says_printing():
+    assert job_in_progress() is False
+    with printer_device_lock(timeout_s=0):  # e.g. another status probe
+        assert job_in_progress() is False
+    with print_job_marker():
+        assert job_in_progress() is True
+    assert job_in_progress() is False
+
+
+def test_concurrent_probe_waits_instead_of_reporting_printing(client, patch_printer_connection):
+    # Another tab's probe holds the device briefly: this probe waits for it
+    # and reads live, it must not claim a job is printing.
+    holding = threading.Event()
+
+    def other_probe():
+        with printer_device_lock():
+            holding.set()
+            threading.Event().wait(0.3)
+
+    t = threading.Thread(target=other_probe)
+    t.start()
+    holding.wait(2)
+    body = client.get("/api/printer/status").json()
+    t.join()
+    assert body["busy"] is False and body["cached_at"] is None
+    assert body["status"]["ready"] is True
+    assert patch_printer_connection.wire == [b"\x1b!?"]
+
+
+def test_probe_lock_timeout_without_job_is_not_printing(client, patch_printer_connection,
+                                                        monkeypatch):
+    from labeljetty.service import printer_status
+
+    monkeypatch.setattr(printer_status, "PROBE_LOCK_WAIT_S", 0.05)
+    with printer_device_lock(timeout_s=0):
+        body = client.get("/api/printer/status").json()
+        html = client.get("/ui/status").text
+    assert body["busy"] is False and body["reachable"] is True
+    assert ">printing</span>" not in html and "not queried" not in html
+    assert patch_printer_connection.wire == []
+
+
+def test_status_card_does_not_read_descriptors_while_printing(client, patch_printer_connection,
+                                                              monkeypatch):
+    calls = []
+    real_info = type(patch_printer_connection).info
+    monkeypatch.setattr(type(patch_printer_connection), "info",
+                        lambda self: calls.append(1) or real_info(self))
+    html = client.get("/ui/status").text  # idle: reads them under the lock
+    assert calls == [1] and "vid:2d37:pid:62de" in html
+    with worker_printing():
+        html = client.get("/ui/status").text
+    assert calls == [1]  # not touched while printing
+    assert "vid:2d37:pid:62de" in html  # last known facts still shown
+
+
+def test_cache_write_failure_does_not_hide_a_good_reading(client, patch_printer_connection,
+                                                          monkeypatch):
+    from labeljetty.service import printer_status
+
+    def locked(*a, **k):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(printer_status, "save_printer_status", locked)
+    r = client.get("/api/printer/status")
+    assert r.status_code == 200
+    assert r.json()["reachable"] is True and r.json()["status"]["ready"] is True
 
 
 def test_live_status_updates_cache_and_reports_language(client, patch_printer_connection):

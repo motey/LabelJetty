@@ -16,7 +16,7 @@ from labeljetty.core.db import (
     init_db,
     save_printer_status,
 )
-from labeljetty.core.device_lock import printer_device_lock
+from labeljetty.core.device_lock import print_job_marker, printer_device_lock
 from labeljetty.printer import LabelPrinter
 from labeljetty.core.logging import get_logger
 
@@ -241,9 +241,12 @@ class PrintService:
             # stay current without a restart.
             reload_config()
 
-            # Own the USB device for the whole job: web status probes skip the
-            # device (and show the status cached below) while this is held.
-            with printer_device_lock(timeout_s=DEVICE_LOCK_WAIT_S) as acquired:
+            # Own the USB device for the whole job. The job marker tells web
+            # status probes that a job (not another probe) holds the device, so
+            # they skip it and show the status cached below.
+            with print_job_marker(), printer_device_lock(
+                timeout_s=DEVICE_LOCK_WAIT_S
+            ) as acquired:
                 if not acquired:
                     raise RuntimeError(
                         "Printer device is busy (lock held for more than "
