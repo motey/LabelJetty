@@ -13,7 +13,7 @@
 #   5. Pull the image and bring the stack up.
 #   6. Print how to reach the UI and what to configure next.
 #
-# Printer selection: LabelJetty auto-detects a connected TSPL printer, so PRINTER_USB is
+# Printer selection: LabelJetty auto-detects a connected label printer, so PRINTER_USB is
 # left UNSET by default. Set it only to pin a specific device (e.g. when several printers
 # are attached). See tunables below.
 #
@@ -85,7 +85,7 @@ $SUDO usermod -aG docker,plugdev "$TARGET_USER" || warn "Could not modify groups
 
 # ---- 3. detect printer(s) + install udev rule -------------------------------------------
 # Find connected USB printers the same way LabelJetty's auto-discovery does: anything that
-# advertises the USB printer interface class (07), plus the known TSPL vendor 2d37 (the
+# advertises the USB printer interface class (07), plus the known printer vendor 2d37 (the
 # reference Vretti/Poskey 420B), in case it doesn't expose class 07. Pure sysfs read.
 declare -a PRINTERS=()
 shopt -s nullglob
@@ -120,7 +120,7 @@ fi
 
 info "Installing udev rule for raw USB printer access."
 {
-  echo "# TSPL label printer(s) — allow the plugdev group raw USB access. Managed by deploy/install.sh."
+  echo "# Label printer(s) — allow the plugdev group raw USB access. Managed by deploy/install.sh."
   for vp in "${PRINTERS[@]}"; do
     echo "SUBSYSTEM==\"usb\", ATTRS{idVendor}==\"${vp%:*}\", ATTRS{idProduct}==\"${vp#*:}\", MODE=\"0660\", GROUP=\"plugdev\""
   done
@@ -174,6 +174,9 @@ services:
       - "c 189:* rmw"
     environment:
 ${PRINTER_USB_LINE}
+      # Printer command language: tspl (default) or zpl. Must match the printer's
+      # current mode (the home page has a 'Check printer language' button).
+      # PRINTER_LANGUAGE: zpl
       DEFAULT_LABEL_WIDTH_MM: "${LABEL_WIDTH_MM}"
       DEFAULT_LABEL_HEIGHT_MM: "${LABEL_HEIGHT_MM}"
       DEFAULT_DPI: "${LABEL_DPI}"
@@ -218,6 +221,8 @@ cat <<EOF
     then  (cd "$LABELJETTY_DIR" && docker compose up -d)   to apply.
   • Printer not found? Either it isn't plugged in/powered, or your image predates
     auto-detection — set PRINTER_USB in the compose file ('lsusb' to find vid:pid).
+  • Nothing prints, no error? The printer may be in ZPL mode: press 'Check printer
+    language' on the home page and set PRINTER_LANGUAGE accordingly.
   • Exposing it beyond a trusted LAN? enable AUTH_MODE=protected (see the compose comments
     and docs: advanced-usage.md#authentication).
   • Homebox user? set HOMEBOX_URL + HOMEBOX_API_KEY to print inventory labels.

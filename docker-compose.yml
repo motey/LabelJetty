@@ -28,6 +28,9 @@ services:
     environment:
       # The only required setting. Find your ids with `lsusb`.
       PRINTER_USB: vid:2d37:pid:62de
+      # Printer command language: tspl (default) or zpl. Must match the printer's
+      # current mode (the home page has a 'Check printer language' button).
+      # PRINTER_LANGUAGE: zpl
       # Match your label stock so jobs without an explicit size print correctly.
       DEFAULT_LABEL_WIDTH_MM: "57"
       DEFAULT_LABEL_HEIGHT_MM: "32"

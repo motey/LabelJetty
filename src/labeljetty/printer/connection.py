@@ -174,7 +174,7 @@ class PrinterConnectionUSB:
 
         if not candidates:
             raise ValueError(
-                "No TSPL printer auto-detected. Connect the printer and power it "
+                "No label printer auto-detected. Connect the printer and power it "
                 "on, or set PRINTER_USB manually — run `lsusb` to find its "
                 "vid:pid (see the Setup guide, 'Find your printer')."
             )
@@ -185,13 +185,13 @@ class PrinterConnectionUSB:
                 for d in candidates
             )
             raise ValueError(
-                "Multiple TSPL printers detected — auto-detect will not guess. "
+                "Multiple label printers detected — auto-detect will not guess. "
                 "Set PRINTER_USB to one of:\n" + listing
             )
 
         dev = candidates[0]
         print(
-            f"Auto-detected TSPL printer: {cls.selector_for(dev)} "
+            f"Auto-detected label printer: {cls.selector_for(dev)} "
             f"({cls.describe(dev)})"
         )
         return cls(dev)
@@ -479,7 +479,7 @@ class PrinterConnectionUSB:
                 if not self.ep_in:
                     raise RuntimeError("USB IN endpoint not found.")
 
-                print("Connected to TSPL printer.")
+                print("Connected to label printer.")
                 return True
 
             except USBError as e:
