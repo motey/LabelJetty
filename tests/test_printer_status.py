@@ -13,6 +13,7 @@ import pytest
 from labeljetty.core.db import PrintJob, get_session, load_printer_status
 from labeljetty.core.device_lock import printer_device_lock
 from labeljetty.service.worker import PrintService
+from labeljetty.printer.zpl import ZPL_IDENTIFY_QUERY
 from tests.conftest import ZPL_HI_REPLY, ZPL_HS_REPLY
 
 
@@ -139,13 +140,13 @@ def test_worker_waits_for_a_probe_holding_the_lock(patch_printer_connection):
 # --------------------------------------------------------------------------- #
 def test_check_language_detects_zpl_mismatch(client, patch_printer_connection):
     con = patch_printer_connection
-    con.responses[b"~HI"] = ZPL_HI_REPLY
+    con.responses[ZPL_IDENTIFY_QUERY] = ZPL_HI_REPLY
     body = client.post("/api/printer/check-language").json()
     assert body["detected"] == "zpl" and body["configured"] == "tspl"
     assert body["matches"] is False and body["level"] == "error"
     assert "ZPL" in body["message"] and "TSPL" in body["message"]
     assert body["model"] == "420B" and body["firmware"] == "V1.037"
-    assert con.wire == [b"~HI"]  # only the identify query, nothing else
+    assert con.wire == [ZPL_IDENTIFY_QUERY]  # only the identify query, nothing else
     # Never switches anything.
     from labeljetty.config import get_config
 
@@ -153,7 +154,7 @@ def test_check_language_detects_zpl_mismatch(client, patch_printer_connection):
 
 
 def test_check_language_match(client, patch_printer_connection, zpl_config):
-    patch_printer_connection.responses[b"~HI"] = ZPL_HI_REPLY
+    patch_printer_connection.responses[ZPL_IDENTIFY_QUERY] = ZPL_HI_REPLY
     body = client.post("/api/printer/check-language").json()
     assert body["matches"] is True and body["level"] == "ok"
 
@@ -178,7 +179,7 @@ def test_check_language_busy(client, patch_printer_connection, monkeypatch):
 
 
 def test_check_language_ui_fragment(client, patch_printer_connection):
-    patch_printer_connection.responses[b"~HI"] = ZPL_HI_REPLY
+    patch_printer_connection.responses[ZPL_IDENTIFY_QUERY] = ZPL_HI_REPLY
     html = client.post("/ui/printer/check-language").text
     assert "answers in ZPL" in html and "var(--err)" in html
 

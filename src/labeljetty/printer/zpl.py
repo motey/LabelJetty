@@ -1,8 +1,12 @@
 """ZPL encoder: ``^GFA`` image jobs, ``~HS`` status, ``~HI`` identification.
 
-Every label is sent as one graphic field covering the whole label::
+Every label is sent as one format whose graphic covers the whole label::
 
     ^XA^PW{w}^LL{h}^LH0,0^FO0,0^GFA,{total},{total},{bytes_per_row},{data}^FS^PQ{n}^XZ
+
+ZPL II limits the byte counts of one ``^GF`` to 99999. A taller label (from
+about 125 mm at 4" width) is split into horizontal bands, one
+``^FO0,{y}^GFA,...^FS`` field each, stacked without gaps.
 
 No CR/LF is inserted anywhere: ZPL generally ignores them between commands, but
 clone firmware is not guaranteed to, and they must never land inside the
@@ -47,7 +51,12 @@ from labeljetty.printer.status import PrinterStatus
 ZPL_GRAPHIC_ENCODINGS: tuple[str, ...] = ("rle", "hex", "z64")
 
 ZPL_STATUS_QUERY = b"~HS"
-ZPL_IDENTIFY_QUERY = b"~HI"
+# CR/LF after ~HI: ZPL ignores it outside a format, and a printer that turns
+# out to speak TSPL (line based) would otherwise keep "~HI" in its line buffer
+# and glue it to the first line of the next job.
+ZPL_IDENTIFY_QUERY = b"~HI\r\n"
+# Maximum byte count of one ^GF field (ZPL II: 1-99999).
+GF_MAX_BYTES = 99_999
 STX = b"\x02"
 ETX = b"\x03"
 
@@ -226,7 +235,7 @@ def decode_graphic_data(data: str | bytes, total_bytes: int, bytes_per_row: int)
     return out
 
 
-_GFA_RE = re.compile(rb"\^GFA,(\d+),(\d+),(\d+),([^\^]*)\^FS")
+_GFA_RE = re.compile(rb"\^FO(\d+),(\d+)\^GFA,(\d+),(\d+),(\d+),([^\^]*)\^FS")
 
 
 def parse_gfa_job(job: bytes) -> Tuple[Image.Image, dict]:
@@ -234,27 +243,44 @@ def parse_gfa_job(job: bytes) -> Tuple[Image.Image, dict]:
 
     Returns ``(img, fields)``: ``img`` in PIL mode ``"1"`` polarity (so it can
     be compared directly with the input image) and the header fields
-    (``total``, ``field_count``, ``bytes_per_row``, ``pw``, ``ll``, ``pq``).
+    (``total``, ``field_count``, ``bytes_per_row``, ``pw``, ``ll``, ``pq``,
+    ``bands``; the counts summed over all bands, ``band_totals`` per band).
+    Bands must be stacked from y=0 without gaps or overlap.
     """
-    match = _GFA_RE.search(job)
-    if not match:
-        raise ValueError("no ^GFA field found")
-    total, field_count, bpr = (int(match.group(i)) for i in (1, 2, 3))
-    data = decode_graphic_data(match.group(4), total, bpr)
-    height = total // bpr
-    img = Image.frombytes("1", (bpr * 8, height), data.translate(_INVERT))
+    bands = list(_GFA_RE.finditer(job))
+    if not bands:
+        raise ValueError("no ^FO..^GFA field found")
+    bprs = {int(m.group(5)) for m in bands}
+    if len(bprs) != 1:
+        raise ValueError(f"bands differ in bytes per row: {sorted(bprs)}")
+    bpr = bprs.pop()
+    data = bytearray()
+    band_totals = []
+    field_count = 0
+    for m in bands:
+        x, y = int(m.group(1)), int(m.group(2))
+        total, count = int(m.group(3)), int(m.group(4))
+        if x != 0 or y != len(data) // bpr:
+            raise ValueError(f"band at {x},{y} does not continue the image")
+        data += decode_graphic_data(m.group(6), total, bpr)
+        band_totals.append(total)
+        field_count += count
+    height = len(data) // bpr
+    img = Image.frombytes("1", (bpr * 8, height), bytes(data).translate(_INVERT))
 
     def _num(cmd: bytes) -> Optional[int]:
         m = re.search(rb"\^" + cmd + rb"(\d+)", job)
         return int(m.group(1)) if m else None
 
     return img, {
-        "total": total,
+        "total": len(data),
         "field_count": field_count,
         "bytes_per_row": bpr,
         "pw": _num(b"PW"),
         "ll": _num(b"LL"),
         "pq": _num(b"PQ"),
+        "bands": len(bands),
+        "band_totals": band_totals,
     }
 
 
@@ -411,12 +437,17 @@ class ZPLEncoder(PrinterEncoder):
 
     def encode_image_job(self, img: Image.Image, copies: int = 1) -> bytes:
         data, bpr = image_to_gf_bytes(img)
-        total = len(data)
-        graphic = encode_graphic_data(data, bpr, self.graphic_encoding)
+        rows_per_band = max(1, GF_MAX_BYTES // bpr)
+        fields = []
+        for y in range(0, img.height, rows_per_band):
+            band = data[y * bpr:(y + rows_per_band) * bpr]
+            total = len(band)
+            graphic = encode_graphic_data(band, bpr, self.graphic_encoding)
+            fields.append(f"^FO0,{y}^GFA,{total},{total},{bpr},{graphic}^FS")
         return (
-            f"^XA^PW{img.width}^LL{img.height}^LH0,0^FO0,0"
-            f"^GFA,{total},{total},{bpr},{graphic}^FS"
-            f"^PQ{max(1, int(copies))}^XZ"
+            f"^XA^PW{img.width}^LL{img.height}^LH0,0"
+            + "".join(fields)
+            + f"^PQ{max(1, int(copies))}^XZ"
         ).encode("ascii")
 
     def feed(self) -> bytes:

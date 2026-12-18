@@ -13,6 +13,7 @@ from labeljetty.printer.label_printer import LabelPrinter
 from labeljetty.printer.status import PrinterStatus
 from labeljetty.printer.tspl import TSPLEncoder
 from labeljetty.printer.zpl import (
+    GF_MAX_BYTES,
     ZPL_GRAPHIC_ENCODINGS,
     ZPLEncoder,
     crc16_ccitt,
@@ -88,6 +89,36 @@ def test_encoder_round_trip_is_pixel_exact(encoding, name):
     decoded, fields = parse_gfa_job(job)
     assert fields["bytes_per_row"] == img.width // 8
     assert fields["total"] == fields["field_count"] == img.width // 8 * img.height
+    assert same_pixels(decoded, img)
+
+
+def test_small_label_is_one_graphic_field_at_the_origin():
+    img = Image.new("1", (456, 255), 1)
+    job = ZPLEncoder("hex").encode_image_job(img)
+    assert job.count(b"^GFA,") == 1
+    assert b"^LH0,0^FO0,0^GFA,14535,14535,57," in job
+
+
+@pytest.mark.parametrize("encoding", ENCODINGS)
+def test_tall_label_is_split_into_bands_under_the_gf_limit(encoding):
+    # 100 x 150 mm @ 203 dpi: 800 x 1199 dots = 119900 bytes, over the
+    # 99999-byte limit of one ^GF field. Rows repeat across the band border,
+    # so an rle ':' must not continue into the next band.
+    img = Image.new("1", (800, 1199), 1)
+    d = ImageDraw.Draw(img)
+    d.rectangle([0, 0, 799, 1198], outline=0)
+    d.rectangle([100, 950, 300, 1100], fill=0)
+    for x in range(0, 800, 40):
+        d.line([(x, 1100), (x, 1198)], fill=0)
+
+    job = ZPLEncoder(encoding).encode_image_job(img, copies=2)
+    decoded, fields = parse_gfa_job(job)
+    assert fields["bands"] == 2
+    assert all(t <= GF_MAX_BYTES for t in fields["band_totals"])
+    assert fields["band_totals"] == [999 * 100, 200 * 100]
+    assert b"^FO0,0^GFA," in job and b"^FO0,999^GFA," in job
+    assert (fields["pw"], fields["ll"], fields["pq"]) == (800, 1199, 2)
+    assert job.count(b"^XA") == 1 and job.count(b"^XZ") == 1
     assert same_pixels(decoded, img)
 
 
