@@ -115,6 +115,43 @@ class WorkerStatus(SQLModel, table=True):
     process_id: Optional[int] = Field(default=None)
 
 
+class PrinterStatusCache(SQLModel, table=True):
+    """The last printer status read by anyone (single row, id=1).
+
+    Written by the worker after every job and by live status probes; read by
+    the web status probe while the worker holds the device, so the UI can show
+    something without opening the busy USB device. A table of its own because
+    the schema is only ever created with ``create_all`` (no migrations): new
+    tables appear in existing databases, new columns would not."""
+
+    id: Optional[int] = Field(default=1, primary_key=True)
+    status: Optional[Dict[str, Any]] = Field(default=None, sa_column=Column(SqlJsonText))
+    language: Optional[str] = None
+    updated_at: datetime = Field(default_factory=datetime.now)
+
+
+def save_printer_status(status: Optional[PrinterStatus], language: str) -> None:
+    """Remember ``status`` (``None`` = printer did not answer) as the latest."""
+    with get_session() as session:
+        session.merge(
+            PrinterStatusCache(
+                id=1,
+                status=status.model_dump() if status is not None else None,
+                language=language,
+                updated_at=datetime.now(),
+            )
+        )
+
+
+def load_printer_status() -> Optional[PrinterStatusCache]:
+    """The latest cached status row, or ``None`` if nothing was cached yet."""
+    with get_session() as session:
+        row = session.get(PrinterStatusCache, 1)
+        if row is not None:
+            session.expunge(row)
+        return row
+
+
 # Database initialization
 def init_db():
     """Initialize database tables"""

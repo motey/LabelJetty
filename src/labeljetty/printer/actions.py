@@ -40,7 +40,7 @@ class LanguageCheckResult(BaseModel):
 def check_printer_language(
     connection: "PrinterConnectionUSB",
     configured: str,
-    timeout_s: float = LANGUAGE_CHECK_TIMEOUT_S,
+    timeout_s: Optional[float] = None,
 ) -> LanguageCheckResult:
     """Send ZPL ``~HI`` (identify) and compare the answer with ``configured``.
 
@@ -51,7 +51,7 @@ def check_printer_language(
     reply = connection.query_until(
         ZPL_IDENTIFY_QUERY,
         lambda r: parse_hi(r) is not None,
-        timeout_s=timeout_s,
+        timeout_s=LANGUAGE_CHECK_TIMEOUT_S if timeout_s is None else timeout_s,
         raw=True,
     )
     ident = parse_hi(reply)

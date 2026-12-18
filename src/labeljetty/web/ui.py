@@ -38,7 +38,7 @@ from labeljetty.core.db import (
     clear_setting_overrides,
 )
 from labeljetty.printer import JobType
-from labeljetty.printer.tspl import QR_TEXT_POSITIONS
+from labeljetty.printer.label_printer import QR_TEXT_POSITIONS
 from labeljetty.printer.render import render_label_png_bytes
 from labeljetty.service.worker import PrintServiceManager
 from labeljetty.core.logging import get_logger
@@ -563,56 +563,58 @@ def ui_update(
     )
 
 
+# Sync (threadpool) on purpose: the status query is blocking USB I/O, and this
+# is polled every 8 s.
 @ui_router.get("/ui/status", response_class=HTMLResponse)
-async def ui_status(
+def ui_status(
     request: Request, access: Annotated[bool, Depends(require_access)]
 ):
+    from labeljetty.service.printer_status import PrinterProbe, probe_printer_status
+
     worker = PrintServiceManager.get_worker_status()
 
-    printer_reachable = False
-    printer_status = None
-    printer_supported = False
-    printer_error = None
     printer_info = None
-    con = None
     try:
-        from labeljetty.printer import TSPLPrinter
-
         con = config.get_printer_connection()
         # USB facts don't need the device claimed, so gather them first — they
-        # stay available even if the connect() below fails (e.g. busy worker).
+        # stay available even if the status query below fails.
         printer_info = con.info()
-        # Fail fast and always release — see disconnect() / printer_status notes.
-        con.connect(max_retries=1)
-        printer = TSPLPrinter(
-            connection=con,
-            label_width_mm=config.DEFAULT_LABEL_WIDTH_MM,
-            label_height_mm=config.DEFAULT_LABEL_HEIGHT_MM,
-            dpi=config.DEFAULT_DPI,
-        )
-        msg = printer.get_status()
-        printer_reachable = True
-        printer_supported = msg is not None
-        printer_status = msg
+        probe = probe_printer_status(config, connection=con)
     except Exception as e:
-        printer_error = str(e)
-    finally:
-        if con is not None:
-            con.disconnect()
+        probe = PrinterProbe(reachable=False, error=str(e), language=config.PRINTER_LANGUAGE)
 
     return templates.TemplateResponse(
         "_status.html",
         {
             "request": request,
             "worker": worker,
-            "printer_reachable": printer_reachable,
-            "printer_supported": printer_supported,
-            "printer_status": printer_status,
-            "printer_error": printer_error,
+            "printer_reachable": probe.reachable,
+            "printer_supported": probe.supported,
+            "printer_status": probe.status,
+            "printer_error": probe.error,
+            "printer_busy": probe.busy,
+            "printer_cached_at": probe.cached_at,
+            "printer_language": probe.language,
             "printer_info": printer_info,
             "autodetected": not config.PRINTER_USB,
         },
     )
+
+
+# Sync (threadpool): blocking USB I/O. Explicit user action only (a button);
+# never part of the status polling, and it never changes any setting.
+@ui_router.post("/ui/printer/check-language", response_class=HTMLResponse)
+def ui_check_language(
+    request: Request, access: Annotated[bool, Depends(require_access)]
+):
+    from labeljetty.service.printer_status import run_language_check
+
+    try:
+        result = run_language_check(config)
+        ctx = {"result": result, "error": None}
+    except Exception as e:
+        ctx = {"result": None, "error": str(e)}
+    return templates.TemplateResponse("_language_check.html", {"request": request, **ctx})
 
 
 # --------------------------------------------------------------------------- #
@@ -642,9 +644,9 @@ def _usb_candidates() -> list[dict]:
     [] if USB can't be enumerated. Lazy import so the page never hard-depends on
     libusb being importable."""
     try:
-        from labeljetty.printer.connection import TSPLPrinterConnectionUSB
+        from labeljetty.printer.connection import PrinterConnectionUSB
 
-        return TSPLPrinterConnectionUSB.list_usb_devices()
+        return PrinterConnectionUSB.list_usb_devices()
     except Exception as e:  # pragma: no cover - depends on host USB stack
         log.warning(f"USB device enumeration failed: {e}")
         return []

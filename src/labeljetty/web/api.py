@@ -1,4 +1,5 @@
 from typing import Annotated, List, Literal, Optional
+from datetime import datetime
 from pathlib import Path
 import uuid
 
@@ -18,11 +19,12 @@ from pydantic import BaseModel, Field
 
 from labeljetty.service.worker import PrintServiceManager, WorkerStatusResponse
 from labeljetty.core.db import get_session, PrintJob
-from labeljetty.printer import (
-    JobType,
-    QRTextPosition,
-    TSPLPrinter,
-    TSPLPrinterStatusMessage,
+from labeljetty.printer import JobType, PrinterStatus, QRTextPosition
+from labeljetty.printer.actions import LanguageCheckResult
+from labeljetty.service.printer_status import (
+    PrinterBusyError,
+    probe_printer_status,
+    run_language_check,
 )
 from labeljetty.printer.render import render_label_png_bytes
 from labeljetty.web.auth import require_access
@@ -41,7 +43,7 @@ fast_api_router: APIRouter = APIRouter()
 #  Request bodies
 # --------------------------------------------------------------------------- #
 # Content rotation, in clockwise degrees. Snapped to these four steps; the label
-# format is unchanged — only the content is turned (see TSPLPrinter._apply_rotation).
+# format is unchanged — only the content is turned (see LabelPrinter._apply_rotation).
 Rotation = Literal[0, 90, 180, 270]
 
 
@@ -386,41 +388,62 @@ class PrinterStatusResponse(BaseModel):
     status_supported: bool = Field(
         description="Whether the printer answered the status query."
     )
-    status: Optional[TSPLPrinterStatusMessage] = Field(
+    status: Optional[PrinterStatus] = Field(
         default=None,
         description="Decoded status, or null if the printer does not report it.",
     )
+    busy: bool = Field(
+        default=False,
+        description="True while a print job holds the printer. The device is then "
+        "not queried; `status` is the last reading, taken at `cached_at`.",
+    )
+    cached_at: Optional[datetime] = Field(
+        default=None, description="When the cached `status` was read (only when busy)."
+    )
+    language: str = Field(
+        default="tspl", description="Configured printer language (PRINTER_LANGUAGE)."
+    )
 
 
+# Sync (threadpool) on purpose: the status query is blocking USB I/O.
 @fast_api_router.get("/printer/status", tags=["Status"])
-async def printer_status(
+def printer_status(
     access: Annotated[bool, Depends(require_access)],
 ) -> PrinterStatusResponse:
-    con = None
-    try:
-        con = config.get_printer_connection()
-        # Fail fast (max_retries=1): if the worker is mid-print and holds the
-        # device, don't loop/flood — just report it as currently unreachable.
-        con.connect(max_retries=1)
-        printer = TSPLPrinter(
-            connection=con,
-            label_width_mm=config.DEFAULT_LABEL_WIDTH_MM,
-            label_height_mm=config.DEFAULT_LABEL_HEIGHT_MM,
-            dpi=config.DEFAULT_DPI,
-        )
-        msg = printer.get_status()
-        return PrinterStatusResponse(
-            reachable=True, status_supported=msg is not None, status=msg
-        )
-    except Exception as e:
+    probe = probe_printer_status(config)
+    if not probe.reachable:
         # Could not even open/talk to the device.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Could not reach printer: {probe.error}",
+        )
+    return PrinterStatusResponse(
+        reachable=True,
+        status_supported=probe.supported,
+        status=probe.status,
+        busy=probe.busy,
+        cached_at=probe.cached_at,
+        language=probe.language,
+    )
+
+
+# Sync (threadpool): blocking USB I/O. POST, because it sends a command to the
+# printer (a harmless identify query), and it is never run automatically.
+@fast_api_router.post("/printer/check-language", tags=["Status"])
+def printer_check_language(
+    access: Annotated[bool, Depends(require_access)],
+) -> LanguageCheckResult:
+    """Ask the printer whether it speaks ZPL (``~HI``) and compare that with
+    the configured PRINTER_LANGUAGE. Changes nothing."""
+    try:
+        return run_language_check(config)
+    except PrinterBusyError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Could not reach printer: {e}",
         )
-    finally:
-        if con is not None:
-            con.disconnect()
 
 
 class PrinterInfoResponse(BaseModel):
@@ -453,7 +476,7 @@ class PrinterInfoResponse(BaseModel):
         default=None, description="Human-friendly device label."
     )
     known_vendor: Optional[str] = Field(
-        default=None, description="Label for a recognised TSPL vendor, if matched."
+        default=None, description="Label for a recognised printer vendor, if matched."
     )
 
 
